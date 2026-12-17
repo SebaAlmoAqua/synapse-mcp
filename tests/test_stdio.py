@@ -290,13 +290,52 @@ DOWNTIME_PM = {
         },
     },
 }
+MEMORY_SEARCH = {
+    "jsonrpc": "2.0",
+    "id": 22,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_memory_search",
+        "arguments": {"include_history": False},
+    },
+}
+MEMORY_HISTORY = {
+    "jsonrpc": "2.0",
+    "id": 23,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_memory_search",
+        "arguments": {
+            "case_id": "case_synapse_label_expiry_rejected",
+            "include_history": True,
+        },
+    },
+}
+MEMORY_RECORD = {
+    "jsonrpc": "2.0",
+    "id": 24,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_memory_record",
+        "arguments": {
+            "case_id": "case_synapse_oh08_padding",
+            "status": "pending",
+            "component": "sap_material",
+            "operation": "material_master_lookup",
+            "error_code": "missing_oh08_match",
+            "evidence_ref": "synapse:oh08:2026-12-15",
+        },
+    },
+}
 
 
-def test_stdio_demo_server_lists_and_calls_all_seventeen_tools():
+def test_stdio_demo_server_lists_and_calls_all_nineteen_tools():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("SYNAPSE_LIVE_SQL", None)
     env.pop("SYNAPSE_OPERATIONAL_LOGS", None)
     env.pop("SYNAPSE_REVEAL_SQL", None)
+    env.pop("SYNAPSE_MEMORY_DB", None)
+    env.pop("SYNAPSE_MEMORY_WRITE", None)
     env.pop("SYNAPSE_SERVER", None)
     env.pop("SYNAPSE_DATABASE", None)
     env.pop("SYNAPSE_ODBC_DRIVER", None)
@@ -337,7 +376,10 @@ def test_stdio_demo_server_lists_and_calls_all_seventeen_tools():
             "synapse_stock_anomalies",
             "synapse_label_anomalies",
             "synapse_downtime_pm",
+            "synapse_memory_search",
+            "synapse_memory_record",
         }
+        assert len(tools) == 19
 
         fields = next(t for t in tools if t["name"] == "synapse_tables")["inputSchema"]["properties"]
         assert fields["page"]["type"] == "integer"
@@ -493,6 +535,32 @@ def test_stdio_demo_server_lists_and_calls_all_seventeen_tools():
             "user4",
         ):
             assert forbidden_field not in encoded
+
+        _send(process, MEMORY_SEARCH)
+        memory_search = _payload(_reply(process, 22))
+        assert memory_search["status"] == "ok"
+        assert memory_search["demo"] is True
+        assert memory_search["warning"]
+        assert [item["case_id"] for item in memory_search["items"]] == [
+            "case_synapse_oh08_padding",
+            "case_synapse_rim_uom_conflict",
+        ]
+        assert memory_search["history"] == []
+
+        _send(process, MEMORY_HISTORY)
+        memory_history = _payload(_reply(process, 23))
+        assert memory_history["status"] == "ok"
+        assert memory_history["items"] == []
+        assert [entry["status"] for entry in memory_history["history"]] == [
+            "pending",
+            "rejected",
+        ]
+
+        _send(process, MEMORY_RECORD)
+        memory_record = _payload(_reply(process, 24))
+        assert memory_record["status"] == "source_unavailable"
+        assert memory_record["error"] == "demo_read_only"
+        assert memory_record["demo"] is True
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

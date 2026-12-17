@@ -1,7 +1,7 @@
 # Synapse Reader MCP (`synapse-mcp`)
 
 Read-only Azure Synapse Serverless SQL access exposed over MCP stdio. The
-server exposes seventeen bounded tools: four catalog metadata tools
+server exposes nineteen bounded tools: four catalog metadata tools
 (`synapse_catalog_status`, `synapse_tables`, `synapse_columns`,
 `synapse_view_definition`) for the allowed schemas `BW`, `IND`, and `IND_GOLD`;
 four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
@@ -9,10 +9,12 @@ four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
 (`synapse_mb51_movements`, `synapse_pt_stock`, `synapse_rim_stock`,
 `synapse_labels_lookup`); four S3 diagnostic tools
 (`synapse_freshness_check`, `synapse_stock_anomalies`,
-`synapse_label_anomalies`, `synapse_downtime_pm`); and the local static SQL
+`synapse_label_anomalies`, `synapse_downtime_pm`); the local static SQL
 contract analyzer (`synapse_contract_analyze`) with strict Serverless
-cost-guards. There is no arbitrary SQL execution endpoint and no user-identity
-or PII data access.
+cost-guards; and two local S4 incident-memory tools (`synapse_memory_search`
+and `synapse_memory_record`) backed by an append-only, human-confirmed SQLite
+precedent store. There is no arbitrary SQL execution endpoint and no
+user-identity or PII data access.
 
 ## Architecture
 
@@ -20,7 +22,9 @@ The package follows a small hexagonal layout: pure policy and response views
 sit in the core, a `CatalogSource` port separates reads from the transport, and
 two adapters implement the port (inline demo data and an Entra ID token-bound
 read-only ODBC adapter). The MCP stdio server is a thin composition root that
-validates caller input before touching any source.
+validates caller input before touching any source. Incident memory is a
+separate local SQLite precedent store behind a pure domain module; it never
+reads or writes Synapse.
 
 ```mermaid
 flowchart LR
@@ -29,10 +33,12 @@ flowchart LR
     S --> T[Pure S1 validation + views<br/>master_trace.py]
     S --> I[Pure S2 inventory, labels<br/>and SQL guard<br/>inventory_labels.py]
     S --> G[Pure S3 diagnostics<br/>and anomaly views<br/>diagnostics.py]
+    S --> M[Pure S4 incident-memory validation<br/>and demo store<br/>incident_memory.py]
     S --> P{{CatalogSource port<br/>contracts.py}}
     P --> D[DemoCatalog<br/>demo.py]
     P --> A[SynapseCatalog<br/>adapter.py]
     A -->|Entra ID token-bound ODBC<br/>ReadOnly intent| X[(Azure Synapse<br/>Serverless SQL)]
+    M --> Q[(Append-only local SQLite<br/>incident memory<br/>incident_memory_sqlite.py)]
 ```
 
 - `synapse_reader/contracts.py`: shared typed contracts, environment gate
@@ -47,12 +53,18 @@ flowchart LR
 - `synapse_reader/diagnostics.py`: pure S3 freshness, PT stock anomaly,
   emitted-label anomaly, and Shoplogix/SAP PM diagnostic validators, request
   cost-guards, anomaly classifiers, and response formatters. No I/O.
+- `synapse_reader/incident_memory.py`: pure S4 incident-memory structured-code
+  validators, environment helpers, revision serializer, and deterministic
+  synthetic demo store. No SQLite or filesystem write I/O.
+- `synapse_reader/incident_memory_sqlite.py`: local Windows-safe, append-only
+  SQLite incident-memory store with read-only search, atomic revision
+  allocation, and integrity guards. Never connects to Synapse.
 - `synapse_reader/demo.py`: deterministic synthetic catalog and S1/S2/S3
   evidence fixtures for `--demo` and tests.
 - `synapse_reader/adapter.py`: live read-only ODBC adapter for Synapse
   Serverless SQL using an Entra ID access token and read-only connection
   intent.
-- `synapse_reader/server.py`: MCP stdio server exposing the seventeen tools.
+- `synapse_reader/server.py`: MCP stdio server exposing the nineteen tools.
 
 ## Tools
 
@@ -235,6 +247,42 @@ live SQL (`SYNAPSE_LIVE_SQL=1`) and operational-log opt-in
 fields (`Ernam`, `Aenam`, `Addr*`, `McName1`, `McStreet`, `NameList`,
 `User4`) are never selected or returned.
 
+### `synapse_memory_search(case_id=None, component=None, operation=None, error_code=None, include_history=False, max_rows=50)`
+
+Searches bounded prior incident-memory precedent. Structured filters are
+optional strict codes: `case_id` (`1–64` ASCII identifier characters, no `..`
+or `--`), and lowercase snake_case `component`, `operation`, and `error_code`
+(1–40 characters). `include_history=true` requires `case_id` and returns up to
+the newest 200 revisions for that case in ascending order, reporting
+`truncated` when older revisions are omitted. `max_rows` is a strict
+integer from 1 to 200 with exact `truncated` reporting. `items` lists only
+cases whose latest revision is `confirmed` by a human; a pending or rejected
+latest revision is never returned as a solution. Returns `status` (`ok` or
+`no_matching_evidence`), `items`, `history`, `truncated`, `demo`, and the
+historical-precedent `warning`. In `--demo` it serves deterministic synthetic
+cases. Outside `--demo`, it requires an absolute `SYNAPSE_MEMORY_DB` path
+(rejecting empty values, `:memory:`, `file:` URIs, control characters,
+relative paths, `..` traversal, UNC or device namespace paths, drive-relative
+paths, alternate data streams, and `?`/`#` characters) and returns
+`source_unavailable` with `demo: false` when unavailable, never falling back to
+demo data.
+
+### `synapse_memory_record(case_id, status, component, operation, error_code, evidence_ref, cause_code=None, resolution_code=None, decided_by=None)`
+
+Appends one structured revision to the local incident-memory store. `status`
+is `pending`, `confirmed`, or `rejected`. `pending` revisions must omit
+`cause_code`, `resolution_code`, and `decided_by`; `confirmed` and `rejected`
+revisions require valid structured `cause_code` and `resolution_code` plus
+`decided_by: "human"` (agent, AI, or automatic decisions are rejected).
+`evidence_ref` is a strict opaque reference (`1–128` ASCII characters, no
+spaces, `..`, `--`, or URLs). Raw logs, free text, SQL, tokens, and PII are
+rejected by the strict validators. In `--demo` writes are refused with
+`status: "source_unavailable"`, `error: "demo_read_only"`, and `demo: true`.
+Outside `--demo`, writes require both an absolute `SYNAPSE_MEMORY_DB` and
+`SYNAPSE_MEMORY_WRITE=1`; otherwise the tool returns `source_unavailable` with
+`demo: false`. On success it returns `status: "ok"`, `demo: false`, the stored
+`record`, and the historical-precedent `warning`.
+
 ### `synapse_contract_analyze(sql_text, expected_sha256=None)`
 
 Pure local static analyzer for caller-supplied SQL text; it works even without
@@ -255,6 +303,8 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 | `SYNAPSE_LIVE_SQL` | Opt-in gate for live Synapse reads (`1`, `true`, `yes`, `on`). Disabled or unset returns `source_unavailable`. | unset (disabled) |
 | `SYNAPSE_REVEAL_SQL` | Opt-in gate allowing `definition_sql` reveal when `include_sql=true` is also requested. | unset (disabled) |
 | `SYNAPSE_OPERATIONAL_LOGS` | Additional opt-in gate for Shoplogix and SAP PM operational-log reads (`synapse_downtime_pm`). Requires `SYNAPSE_LIVE_SQL=1` as well. | unset (disabled) |
+| `SYNAPSE_MEMORY_DB` | Absolute filesystem path to the local append-only SQLite incident-memory store. Relative paths, `:memory:`, `file:` URIs, control characters, `..` traversal, UNC or device namespace paths, drive-relative paths, alternate data streams, and `?`/`#` characters are rejected. | unset (disabled) |
+| `SYNAPSE_MEMORY_WRITE` | Opt-in gate for incident-memory writes (`synapse_memory_record`; requires the literal `1`). Search stays read-only and never needs it. | unset (disabled) |
 | `SYNAPSE_SERVER` | Synapse Serverless SQL server name. | Built-in endpoint (not exposed) |
 | `SYNAPSE_DATABASE` | Synapse database name. | `ondemand` |
 | `SYNAPSE_ODBC_DRIVER` | ODBC driver name for the Entra ID token-bound connection. | auto-detected |
@@ -293,6 +343,16 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
   also strip those fields defensively.
 - SQL error text, access tokens, connection strings, and internal hostnames
   are never returned in tool output.
+- Incident memory is local and append-only: no Synapse writes, no arbitrary SQL
+  execution, and no raw logs, free text, tokens, URLs, or PII in structured
+  codes and evidence references. Only latest human-confirmed revisions are
+  returned as solutions; prior memory is historical precedent only and never
+  proves the root cause of a current anomaly. `--demo` refuses memory writes,
+  and non-demo writes require both `SYNAPSE_MEMORY_DB` and
+  `SYNAPSE_MEMORY_WRITE=1`. Missing or invalid store configuration returns
+  `source_unavailable` with `demo: false` and never falls back to demo data.
+  Store I/O or integrity failures return a redacted `source_error` without
+  leaking filesystem paths.
 - Authentication uses a short-lived Entra ID access token passed to ODBC via
   `ODBC_SQL_COPT_SS_ACCESS_TOKEN` with `Encrypt=yes;TrustServerCertificate=no;ApplicationIntent=ReadOnly`.
   Tokens are never persisted or logged.

@@ -1,14 +1,17 @@
 """MCP stdio server exposing the read-only Synapse serverless catalog.
 
-Seventeen read-only tools with no arbitrary SQL execution: four catalog
-metadata tools, four S1 SAP material/order/lot/product evidence tools, four S2
-MB51 movement, PT stock, RIM stock, and emitted-label evidence tools, four S3
+Nineteen bounded tools with no arbitrary SQL execution: four catalog metadata
+tools, four S1 SAP material/order/lot/product evidence tools, four S2 MB51
+movement, PT stock, RIM stock, and emitted-label evidence tools, four S3
 freshness, PT stock anomaly, emitted-label anomaly, and Shoplogix/SAP PM
-downtime diagnostics tools, plus the local static SQL contract analyzer. Run
-with ``--demo`` for the deterministic synthetic catalog. Live reads require
-the separate SYNAPSE_LIVE_SQL opt-in enforced by the adapter; view SQL reveal
-additionally requires SYNAPSE_REVEAL_SQL, and Shoplogix/SAP PM operational
-diagnostics additionally require SYNAPSE_OPERATIONAL_LOGS.
+downtime diagnostics tools, the local static SQL contract analyzer, and two S4
+structured incident-memory tools (search and append-only human-confirmed
+recording). Run with ``--demo`` for the deterministic synthetic catalog. Live
+reads require the separate SYNAPSE_LIVE_SQL opt-in enforced by the adapter;
+view SQL reveal additionally requires SYNAPSE_REVEAL_SQL, Shoplogix/SAP PM
+operational diagnostics additionally require SYNAPSE_OPERATIONAL_LOGS, and the
+local SQLite incident-memory store uses SYNAPSE_MEMORY_DB with writes gated by
+SYNAPSE_MEMORY_WRITE.
 """
 
 from __future__ import annotations
@@ -40,6 +43,8 @@ from .contracts import (
     SYNAPSE_REVEAL_SQL_ENV,
     CatalogSource,
     CatalogUnavailable,
+    MemoryStoreError,
+    MemoryValidationError,
     SourceUnavailable,
     SynapseQueryError,
     live_sql_allowed,
@@ -55,6 +60,15 @@ from .diagnostics import (
     validate_freshness_datasets,
     validate_label_anomalies_request,
     validate_stock_anomalies_request,
+)
+from .incident_memory import (
+    INCIDENT_MEMORY_WARNING,
+    memory_db_path,
+    memory_write_allowed,
+    parse_record_request,
+    parse_search_request,
+    revision_to_dict,
+    search_demo_memory,
 )
 from .inventory_labels import (
     analyze_sql_contract,
@@ -114,13 +128,19 @@ INSTRUCTIONS = (
     "date window of at most 31 days; user-identity and address fields are "
     "never selected or returned). Use synapse_contract_analyze for local "
     "static SQL contract analysis (read-only check, serverless hygiene "
-    "findings, and optional SHA-256 drift) with no database access. There is "
-    "no arbitrary SQL execution, no unbounded query, and no user-identity or "
+    "findings, and optional SHA-256 drift) with no database access. Use "
+    "synapse_memory_search for bounded prior incident-memory precedent "
+    "(latest human-confirmed revisions only; optional case history) and "
+    "synapse_memory_record to append structured pending, confirmed, or "
+    "rejected revisions (confirmed/rejected require decided_by='human'; raw "
+    "logs, free text, SQL, URLs, and tokens are rejected). There is no "
+    "arbitrary SQL execution, no unbounded query, and no user-identity or "
     "PII selection. Outside --demo, live reads require SYNAPSE_LIVE_SQL=1; "
     "Shoplogix and SAP PM downtime diagnostics additionally require "
-    "SYNAPSE_OPERATIONAL_LOGS=1. An unavailable source returns "
-    "source_unavailable with demo=false and never falls back to the synthetic "
-    "demo catalog."
+    "SYNAPSE_OPERATIONAL_LOGS=1; incident memory reads require an absolute "
+    "SYNAPSE_MEMORY_DB path and writes additionally require "
+    "SYNAPSE_MEMORY_WRITE=1. An unavailable source returns source_unavailable "
+    "with demo=false and never falls back to the synthetic demo catalog."
 )
 
 SOURCE_UNAVAILABLE_DETAIL = (
@@ -129,6 +149,15 @@ SOURCE_UNAVAILABLE_DETAIL = (
 )
 CATALOG_FAILED_DETAIL = "Catalog read failed."
 CATALOG_TIMEOUT_DETAIL = "Catalog read timed out."
+MEMORY_UNAVAILABLE_WARNING = (
+    "Incident memory store is unavailable; set SYNAPSE_MEMORY_DB to an "
+    "absolute SQLite path or run with --demo."
+)
+MEMORY_SOURCE_ERROR_WARNING = (
+    "Incident memory store could not be read safely; verify the configured "
+    "database path and file integrity."
+)
+MEMORY_DEMO_WRITE_WARNING = "Incident memory writes are disabled in --demo mode."
 
 
 # Advertise client types without coercing values before domain validation.
@@ -1130,6 +1159,157 @@ def build_server(
             )
         except SynapseQueryError as exc:
             return {"error": exc.code, "detail": str(exc)}
+
+    def memory_search_unavailable() -> dict:
+        return {
+            "status": "source_unavailable",
+            "error": "source_unavailable",
+            "demo": False,
+            "items": [],
+            "history": [],
+            "truncated": False,
+            "warning": MEMORY_UNAVAILABLE_WARNING,
+        }
+
+    def memory_search_error() -> dict:
+        return {
+            "status": "source_error",
+            "error": "source_error",
+            "demo": False,
+            "items": [],
+            "history": [],
+            "truncated": False,
+            "warning": MEMORY_SOURCE_ERROR_WARNING,
+        }
+
+    def memory_record_unavailable() -> dict:
+        return {
+            "status": "source_unavailable",
+            "error": "source_unavailable",
+            "demo": False,
+            "warning": MEMORY_UNAVAILABLE_WARNING,
+        }
+
+    def memory_record_error() -> dict:
+        return {
+            "status": "source_error",
+            "error": "source_error",
+            "demo": False,
+            "warning": MEMORY_SOURCE_ERROR_WARNING,
+        }
+
+    @server.tool(
+        description=(
+            "Search bounded prior incident-memory precedent. Returns only "
+            "latest human-confirmed revisions as solutions; optional "
+            "structured case history requires case_id. Prior memory is "
+            "historical precedent only and never proves current root cause."
+        )
+    )
+    def synapse_memory_search(
+        case_id: _OptionalString = None,
+        component: _OptionalString = None,
+        operation: _OptionalString = None,
+        error_code: _OptionalString = None,
+        include_history: _ToolBool = False,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            request = parse_search_request(
+                case_id,
+                component,
+                operation,
+                error_code,
+                include_history,
+                max_rows,
+            )
+        except MemoryValidationError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if bool(source.is_demo):
+            payload = search_demo_memory(request)
+            payload["demo"] = True
+            payload["warning"] = INCIDENT_MEMORY_WARNING
+            return payload
+        try:
+            db_path = memory_db_path(environ)
+        except MemoryValidationError:
+            return memory_search_unavailable()
+        if db_path is None:
+            return memory_search_unavailable()
+        try:
+            from .incident_memory_sqlite import search_memory_readonly
+
+            payload = dict(search_memory_readonly(db_path, request))
+        except MemoryStoreError:
+            return memory_search_error()
+        except Exception:
+            return memory_search_error()
+        payload["demo"] = False
+        payload["warning"] = INCIDENT_MEMORY_WARNING
+        return payload
+
+    @server.tool(
+        description=(
+            "Append one structured incident-memory revision (pending, "
+            "confirmed, or rejected). Confirmed and rejected revisions require "
+            "structured cause_code/resolution_code and decided_by='human'; "
+            "raw logs, free text, SQL, URLs, and tokens are rejected. Writes "
+            "are refused in --demo and require SYNAPSE_MEMORY_WRITE=1."
+        )
+    )
+    def synapse_memory_record(
+        case_id: _ToolString,
+        status: _ToolString,
+        component: _ToolString,
+        operation: _ToolString,
+        error_code: _ToolString,
+        evidence_ref: _ToolString,
+        cause_code: _OptionalString = None,
+        resolution_code: _OptionalString = None,
+        decided_by: _OptionalString = None,
+    ) -> dict:
+        try:
+            request = parse_record_request(
+                case_id,
+                status,
+                component,
+                operation,
+                error_code,
+                evidence_ref,
+                cause_code,
+                resolution_code,
+                decided_by,
+            )
+        except MemoryValidationError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if bool(source.is_demo):
+            return {
+                "status": "source_unavailable",
+                "error": "demo_read_only",
+                "demo": True,
+                "warning": MEMORY_DEMO_WRITE_WARNING,
+            }
+        try:
+            db_path = memory_db_path(environ)
+        except MemoryValidationError:
+            db_path = None
+        if db_path is None or not memory_write_allowed(environ):
+            return memory_record_unavailable()
+        try:
+            from .incident_memory_sqlite import record_memory_revision
+
+            revision = record_memory_revision(db_path, request)
+            record_payload = revision_to_dict(revision)
+        except MemoryStoreError:
+            return memory_record_error()
+        except Exception:
+            return memory_record_error()
+        return {
+            "status": "ok",
+            "demo": False,
+            "record": record_payload,
+            "warning": INCIDENT_MEMORY_WARNING,
+        }
 
     return server
 

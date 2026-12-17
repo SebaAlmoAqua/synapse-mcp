@@ -16,6 +16,8 @@ DEFAULT_SYNAPSE_ENDPOINT = f"{DEFAULT_SYNAPSE_SERVER}.sql.azuresynapse.net"
 SYNAPSE_LIVE_SQL_ENV = "SYNAPSE_LIVE_SQL"
 SYNAPSE_REVEAL_SQL_ENV = "SYNAPSE_REVEAL_SQL"
 SYNAPSE_OPERATIONAL_LOGS_ENV = "SYNAPSE_OPERATIONAL_LOGS"
+SYNAPSE_MEMORY_DB_ENV = "SYNAPSE_MEMORY_DB"
+SYNAPSE_MEMORY_WRITE_ENV = "SYNAPSE_MEMORY_WRITE"
 SYNAPSE_SERVER_ENV = "SYNAPSE_SERVER"
 SYNAPSE_DATABASE_ENV = "SYNAPSE_DATABASE"
 SYNAPSE_ODBC_DRIVER_ENV = "SYNAPSE_ODBC_DRIVER"
@@ -105,6 +107,60 @@ class CatalogUnavailable(RuntimeError):
     def __init__(self, code: str = "catalog_unavailable", detail: str = "") -> None:
         self.code = code
         super().__init__(detail or code)
+
+
+class MemoryValidationError(ValueError):
+    """Typed rejection for invalid structured incident-memory input."""
+
+    def __init__(self, code: str = "invalid_request", detail: str = "") -> None:
+        self.code = code
+        super().__init__(detail or code)
+
+
+class MemoryStoreError(RuntimeError):
+    """Redacted SQLite incident-memory store I/O or integrity failure."""
+
+    def __init__(self, code: str = "source_error", detail: str = "") -> None:
+        self.code = code
+        super().__init__(detail or code)
+
+
+@dataclass(frozen=True)
+class MemorySearchRequest:
+    case_id: str | None = None
+    component: str | None = None
+    operation: str | None = None
+    error_code: str | None = None
+    include_history: bool = False
+    max_rows: int = 50
+
+
+@dataclass(frozen=True)
+class MemoryRecordRequest:
+    case_id: str
+    status: str
+    component: str
+    operation: str
+    error_code: str
+    evidence_ref: str
+    cause_code: str | None = None
+    resolution_code: str | None = None
+    decided_by: str | None = None
+
+
+@dataclass(frozen=True)
+class MemoryRevision:
+    case_id: str
+    revision: int
+    status: str
+    component: str
+    operation: str
+    error_code: str
+    evidence_ref: str
+    cause_code: str | None
+    resolution_code: str | None
+    decided_by: str | None
+    recorded_at: str
 
 
 @dataclass(frozen=True)
