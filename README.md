@@ -1,15 +1,18 @@
 # Synapse Reader MCP (`synapse-mcp`)
 
 Read-only Azure Synapse Serverless SQL access exposed over MCP stdio. The
-server exposes thirteen bounded tools: four catalog metadata tools
+server exposes seventeen bounded tools: four catalog metadata tools
 (`synapse_catalog_status`, `synapse_tables`, `synapse_columns`,
 `synapse_view_definition`) for the allowed schemas `BW`, `IND`, and `IND_GOLD`;
 four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
 `synapse_lot_trace`, `synapse_product_360`); four S2 inventory and label tools
 (`synapse_mb51_movements`, `synapse_pt_stock`, `synapse_rim_stock`,
-`synapse_labels_lookup`); and the local static SQL contract analyzer
-(`synapse_contract_analyze`) with strict Serverless cost-guards. There is no
-arbitrary SQL execution endpoint and no user-identity or PII data access.
+`synapse_labels_lookup`); four S3 diagnostic tools
+(`synapse_freshness_check`, `synapse_stock_anomalies`,
+`synapse_label_anomalies`, `synapse_downtime_pm`); and the local static SQL
+contract analyzer (`synapse_contract_analyze`) with strict Serverless
+cost-guards. There is no arbitrary SQL execution endpoint and no user-identity
+or PII data access.
 
 ## Architecture
 
@@ -25,6 +28,7 @@ flowchart LR
     S --> V[Pure catalog validation + views<br/>catalog.py]
     S --> T[Pure S1 validation + views<br/>master_trace.py]
     S --> I[Pure S2 inventory, labels<br/>and SQL guard<br/>inventory_labels.py]
+    S --> G[Pure S3 diagnostics<br/>and anomaly views<br/>diagnostics.py]
     S --> P{{CatalogSource port<br/>contracts.py}}
     P --> D[DemoCatalog<br/>demo.py]
     P --> A[SynapseCatalog<br/>adapter.py]
@@ -40,12 +44,15 @@ flowchart LR
 - `synapse_reader/inventory_labels.py`: pure S2 MB51, PT stock, RIM stock,
   emitted-label validators, fail-closed mixed-UOM response formatters, and the
   static SQL contract analyzer. No I/O.
-- `synapse_reader/demo.py`: deterministic synthetic catalog and S1/S2 evidence
-  fixtures for `--demo` and tests.
+- `synapse_reader/diagnostics.py`: pure S3 freshness, PT stock anomaly,
+  emitted-label anomaly, and Shoplogix/SAP PM diagnostic validators, request
+  cost-guards, anomaly classifiers, and response formatters. No I/O.
+- `synapse_reader/demo.py`: deterministic synthetic catalog and S1/S2/S3
+  evidence fixtures for `--demo` and tests.
 - `synapse_reader/adapter.py`: live read-only ODBC adapter for Synapse
   Serverless SQL using an Entra ID access token and read-only connection
   intent.
-- `synapse_reader/server.py`: MCP stdio server exposing the thirteen tools.
+- `synapse_reader/server.py`: MCP stdio server exposing the seventeen tools.
 
 ## Tools
 
@@ -167,6 +174,67 @@ exist), `summary_by_status`, `summary_by_shipping_status`,
 `restrictions_present`, and `eligible_markets`. Emits findings
 `restrictions_present`, `missing_net_weight`, and `results_truncated`.
 
+### `synapse_freshness_check(datasets=None, reference_date=None)`
+
+Reports bounded dataset marker freshness for known datasets (`vmb51`,
+`pt_stock`, `rim_stock`, `oh08`, `pt_consolidado`, `plan_compliance`,
+`shoplogix_paros`). Accepts one dataset name or a list of names, deduplicated
+in order, and an optional strict ISO `reference_date` (`YYYY-MM-DD`, default
+today). Date markers classify as `fresh` (<= 2 days), `stale_warning` (3–7
+days), or `stale_critical` (> 7 days); `YYYYMM` calendar-month markers classify
+as `fresh` (<= 1 month), `stale_warning` (2 months), or `stale_critical`
+(>= 3 months). Future markers return `future_marker` with clamped age, and
+missing markers or absent rows return `empty_or_unavailable` with
+`age_days: null`. Returns `datasets`, `summary_by_state`, status (`ok` when any
+dataset has present evidence, otherwise `no_matching_evidence`), and `warning`.
+
+Outside demo mode, `shoplogix_paros` requires `SYNAPSE_OPERATIONAL_LOGS=1`
+in addition to live SQL access. Without that opt-in, explicit requests including
+it return `source_unavailable` before querying any dataset. Default requests
+query only the other six datasets and return
+`skipped_opt_in_datasets: ["shoplogix_paros"]`.
+
+### `synapse_stock_anomalies(plant=None, material_id=None, snapshot_date=None, expiring_within_days=30, max_rows=50)`
+
+Classifies bounded PT stock rows into deterministic anomaly codes:
+`negative_stock`, `blocked_stock`, `inspection_stock`, `expired`, and
+`expiring_soon` (`expiration_date` compared against `snapshot_date` when both
+parse as ISO dates; an anomalous row with blank `base_uom` adds
+`missing_base_uom`). Serverless cost-guard: requires `plant` or `material_id`.
+`expiring_within_days` must be an integer from 0 to 365. The default snapshot is the
+global latest date. Stock expiring on the snapshot date is `expiring_soon`
+even at a zero-day horizon; only earlier dates are `expired`. Only anomalous rows are
+included; `anomalous_totals_by_uom` sums only rows with non-empty `base_uom`
+and never sums across mixed units, while `missing_uom_rows` counts anomalous
+blank-UOM rows. Reports `summary_by_anomaly_code`, `truncated`, findings
+(`missing_base_uom`, `results_truncated`), and `warning`.
+
+### `synapse_label_anomalies(plant=None, material_id=None, lot=None, work_order=None, max_rows=50)`
+
+Classifies bounded emitted-label rows into deterministic anomaly codes:
+`label_restricted`, `label_missing_or_invalid_weight` (missing, non-finite, or
+non-positive `net_weight_kg`), `label_status_anomaly` (non-blank status outside
+the affirmative set), and `label_shipping_pending` (pending, error, rejected,
+blocked, hold, or failure shipping status). Serverless cost-guard: requires at
+least one of `plant`, `material_id`, `lot`, or `work_order`. Only anomalous
+rows are included; returns `summary_by_anomaly_code`, `summary_by_material`,
+`truncated`, and `warning`.
+
+### `synapse_downtime_pm(window_start, window_end, source="all", plant=None, area=None, machine=None, equipment=None, max_rows=50)`
+
+Summarizes bounded Shoplogix downtime (`total_duration`, `total_occurrences`,
+`top_machines`, `top_reasons`, preserving `None` when no finite durations
+exist) and SAP PM orders/notifications (`total_orders`, `summary_by_type`,
+`summary_by_phase`, `total_notifications`, `breakdown_count`,
+`summary_by_equipment`). `source` is one of `all`, `shoplogix`, `pm_orders`,
+or `pm_notifications`. Serverless cost-guard: requires an explicit half-open
+`window_start`/`window_end` of at most 31 days. Outside `--demo`, requires both
+live SQL (`SYNAPSE_LIVE_SQL=1`) and operational-log opt-in
+(`SYNAPSE_OPERATIONAL_LOGS=1`); otherwise returns `source_unavailable` with
+`demo: false` and never falls back to demo data. User-identity and address
+fields (`Ernam`, `Aenam`, `Addr*`, `McName1`, `McStreet`, `NameList`,
+`User4`) are never selected or returned.
+
 ### `synapse_contract_analyze(sql_text, expected_sha256=None)`
 
 Pure local static analyzer for caller-supplied SQL text; it works even without
@@ -186,6 +254,7 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 | --- | --- | --- |
 | `SYNAPSE_LIVE_SQL` | Opt-in gate for live Synapse reads (`1`, `true`, `yes`, `on`). Disabled or unset returns `source_unavailable`. | unset (disabled) |
 | `SYNAPSE_REVEAL_SQL` | Opt-in gate allowing `definition_sql` reveal when `include_sql=true` is also requested. | unset (disabled) |
+| `SYNAPSE_OPERATIONAL_LOGS` | Additional opt-in gate for Shoplogix and SAP PM operational-log reads (`synapse_downtime_pm`). Requires `SYNAPSE_LIVE_SQL=1` as well. | unset (disabled) |
 | `SYNAPSE_SERVER` | Synapse Serverless SQL server name. | Built-in endpoint (not exposed) |
 | `SYNAPSE_DATABASE` | Synapse database name. | `ondemand` |
 | `SYNAPSE_ODBC_DRIVER` | ODBC driver name for the Entra ID token-bound connection. | auto-detected |
@@ -193,9 +262,10 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 ## Safety boundaries
 
 - Read-only only: no DDL/DML, no arbitrary SQL execution, and no write path.
-- Live reads require the explicit `SYNAPSE_LIVE_SQL` opt-in. An unavailable
-  live source reports `source_unavailable` with `demo: false` and never falls
-  back to the synthetic demo catalog.
+- Live reads require the explicit `SYNAPSE_LIVE_SQL` opt-in. Shoplogix and SAP
+  PM operational-log reads additionally require `SYNAPSE_OPERATIONAL_LOGS=1`.
+  An unavailable live source reports `source_unavailable` with `demo: false`
+  and never falls back to the synthetic demo catalog.
 - View SQL text is hidden by default. Revealing it requires both
   `include_sql=true` and `SYNAPSE_REVEAL_SQL`.
 - Caller parameters are strictly validated before any source access: allowed
@@ -205,15 +275,22 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 - Serverless cost-guards: mandatory bounded predicates for order status
   (`order_number`, `material_id`, or a window of at most 90 days), MB51
   (explicit 90-day summary / 31-day detail window plus a narrowing filter),
-  PT stock, RIM stock, and emitted labels; at most 36 material IDs; half-open
-  windows capped at 90/366 days depending on the tool; `max_rows` bounded to
-  1–100 with `TOP (max_rows + 1)` truncation; and SQL-side grouping for OH08
-  and plan compliance in the live adapter.
+  PT stock, RIM stock, emitted labels, PT stock anomalies (`plant` or
+  `material_id`), emitted-label anomalies (`plant`, `material_id`, `lot`, or
+  `work_order`), and downtime/PM diagnostics (explicit window of at most 31
+  days); at most 36 material IDs; half-open windows capped at 90/366/31 days
+  depending on the tool; `max_rows` bounded to 1–100 with `TOP (max_rows + 1)`
+  truncation; and SQL-side grouping for OH08 and plan compliance in the live
+  adapter.
 - Fail-closed unit aggregation: PT and RIM responses suppress cross-UOM sums
-  (emitting `mixed_base_uom` and `totals_by_uom` or `unit_conflict`), and MB51
-  summary groups never sum across mixed base units.
-- User-identity columns (`id_usuario`, `Nombre_Usuario`, `Usuario`) are never
-  selected or returned.
+  (emitting `mixed_base_uom` and `totals_by_uom` or `unit_conflict`), PT stock
+  anomaly totals include only anomalous rows with a non-empty `base_uom`
+  (`missing_uom_rows` counts excluded rows), and MB51 summary groups never sum
+  across mixed base units.
+- User-identity columns (`id_usuario`, `Nombre_Usuario`, `Usuario`) and SAP PM
+  user/address fields (`Ernam`, `Aenam`, `Addr*`, `McName1`, `McStreet`,
+  `NameList`, `User4`) are never selected or returned; diagnostic responses
+  also strip those fields defensively.
 - SQL error text, access tokens, connection strings, and internal hostnames
   are never returned in tool output.
 - Authentication uses a short-lived Entra ID access token passed to ODBC via
@@ -235,6 +312,8 @@ Serve the live catalog (requires `SYNAPSE_LIVE_SQL=1` for catalog reads):
 
 ```powershell
 $env:SYNAPSE_LIVE_SQL = "1"
+# Optional: enable Shoplogix/SAP PM diagnostics for synapse_downtime_pm
+$env:SYNAPSE_OPERATIONAL_LOGS = "1"
 python -B -m synapse_reader
 ```
 

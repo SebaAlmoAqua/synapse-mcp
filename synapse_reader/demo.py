@@ -5,6 +5,9 @@ All metadata is synthetic and contains no secrets, credentials, or row data.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from typing import NamedTuple
+
 from .catalog import (
     DEMO_ALIAS, validate_object_name, validate_pagination, validate_query_fragment,
     validate_schema, validate_table_type,
@@ -12,6 +15,7 @@ from .catalog import (
 from .contracts import (
     ALLOWED_SCHEMAS,
     ColumnInfo,
+    DatasetFreshnessRecord,
     EmittedLabelRecord,
     HarvestF5Record,
     LotAccountingRecord,
@@ -24,10 +28,21 @@ from .contracts import (
     PtLotSummaryRecord,
     PtStockRecord,
     RimStockRecord,
+    SapPmNotificationRecord,
+    SapPmOrderRecord,
     SchemaObjectCount,
+    ShoplogixDowntimeRecord,
     SynapseQueryError,
     TableSummary,
     ViewDefinition,
+)
+from .diagnostics import (
+    classify_label_anomaly_codes,
+    classify_stock_anomaly_codes,
+    validate_downtime_pm_request,
+    validate_freshness_datasets,
+    validate_label_anomalies_request,
+    validate_stock_anomalies_request,
 )
 from .inventory_labels import (
     validate_labels_request,
@@ -790,6 +805,146 @@ _MB51_SCOPE_TYPES = {
     "transfers": frozenset({"311", "321", "415"}),
 }
 
+_FRESHNESS_FIXTURES: tuple[DatasetFreshnessRecord, ...] = (
+    DatasetFreshnessRecord(
+        dataset="vmb51",
+        source_object="IND.vMB51",
+        latest_marker="2026-01-31",
+        marker_kind="date",
+        row_present=True,
+    ),
+    DatasetFreshnessRecord(
+        dataset="pt_stock",
+        source_object="BW.vStock_PT_Acuicola_OH20",
+        latest_marker="2026-01-20",
+        marker_kind="date",
+        row_present=True,
+    ),
+    DatasetFreshnessRecord(
+        dataset="rim_stock",
+        source_object="BW.InformeStockRIM_OH13",
+        latest_marker="202602",
+        marker_kind="calmonth",
+        row_present=True,
+    ),
+    DatasetFreshnessRecord(
+        dataset="oh08",
+        source_object="BW.ListaMateriales_OH08-1",
+        latest_marker="2026-02-15",
+        marker_kind="date",
+        row_present=True,
+    ),
+    DatasetFreshnessRecord(
+        dataset="pt_consolidado",
+        source_object="IND.consolidadoMaterialesXLS",
+        latest_marker="2026-02-15",
+        marker_kind="date",
+        row_present=True,
+    ),
+    DatasetFreshnessRecord(
+        dataset="plan_compliance",
+        source_object="IND.vPlanCompliance",
+        latest_marker="2026-02-10",
+        marker_kind="date",
+        row_present=True,
+    ),
+    DatasetFreshnessRecord(
+        dataset="shoplogix_paros",
+        source_object="IND_GOLD.SHOPLOGIX_FACT_PAROS",
+        latest_marker="2026-02-14",
+        marker_kind="date",
+        row_present=True,
+    ),
+)
+_FRESHNESS_BY_DATASET = {
+    record.dataset: record for record in _FRESHNESS_FIXTURES
+}
+
+class _DowntimeEvent(NamedTuple):
+    day: str
+    plant: str
+    area: str
+    machine: str
+    category: str
+    reason: str
+    duration: float
+
+
+_SHOPLOGIX_EVENTS = (
+    _DowntimeEvent("2026-01-10", "A060", "FILLET", "LINE-01", "UNPLANNED", "BLADE_CHANGE", 20),
+    _DowntimeEvent("2026-01-12", "A060", "FILLET", "LINE-01", "UNPLANNED", "BLADE_CHANGE", 25),
+    _DowntimeEvent("2026-01-15", "A060", "FILLET", "LINE-01", "UNPLANNED", "CONVEYOR_JAM", 15),
+    _DowntimeEvent("2026-01-20", "A061", "PACK", "LINE-02", "PLANNED", "CONVEYOR_JAM", 30),
+)
+
+_SAP_PM_ORDER_FIXTURES: tuple[SapPmOrderRecord, ...] = (
+    SapPmOrderRecord(
+        record_id=1,
+        order_number="PM-1001",
+        order_type="PM01",
+        plant="A060",
+        equipment_id="EQ-001",
+        equipment_text="Fillet Line 1",
+        short_text="Preventive maintenance",
+        phase="RELEASED",
+        system_status="REL",
+        start_date="2026-01-10",
+        finish_date="2026-01-11",
+        work_center="WC-01",
+        activity_type="MAINT",
+    ),
+    SapPmOrderRecord(
+        record_id=2,
+        order_number="PM-1002",
+        order_type="PM02",
+        plant="A061",
+        equipment_id="EQ-002",
+        equipment_text="Packing Line 2",
+        short_text="Corrective maintenance",
+        phase="CLOSED",
+        system_status="CLSD",
+        start_date="2026-01-20",
+        finish_date="2026-01-22",
+        work_center="WC-02",
+        activity_type="MAINT",
+    ),
+)
+
+_SAP_PM_NOTIFICATION_FIXTURES: tuple[SapPmNotificationRecord, ...] = (
+    SapPmNotificationRecord(
+        record_id=1,
+        order_number="PM-1001",
+        plant="A060",
+        equipment_id="EQ-001",
+        equipment_text="Fillet Line 1",
+        work_center="WC-01",
+        created_date="2026-01-12",
+        malfunction_start="2026-01-10",
+        malfunction_end="2026-01-12",
+        downtime_raw="2.5",
+        breakdown=True,
+        system_status="OPEN",
+        damage_text="Blade wear",
+        cause_group_text="Wear",
+    ),
+    SapPmNotificationRecord(
+        record_id=2,
+        order_number="PM-1002",
+        plant="A061",
+        equipment_id="EQ-002",
+        equipment_text="Packing Line 2",
+        work_center="WC-02",
+        created_date="2026-01-21",
+        malfunction_start="2026-01-20",
+        malfunction_end="2026-01-21",
+        downtime_raw="1.0",
+        breakdown=False,
+        system_status="CLOSED",
+        damage_text="Sensor adjustment",
+        cause_group_text="Adjustment",
+    ),
+)
+
 
 def _canonical_material_or_none(value: object) -> str | None:
     if value is None:
@@ -824,6 +979,9 @@ class DemoCatalog:
     database_name = "ondemand"
 
     def live_available(self) -> bool:
+        return True
+
+    def operational_logs_available(self) -> bool:
         return True
 
     def schema_counts(self) -> tuple[SchemaObjectCount, ...]:
@@ -1383,4 +1541,229 @@ class DemoCatalog:
             and (plant_code is None or (record.plant or "").upper() == plant_code)
         ]
         matched.sort(key=lambda item: item.label_number or "")
+        return _bounded(matched, limit)
+
+    def fetch_dataset_freshness(
+        self, *, datasets: tuple[str, ...] = ()
+    ) -> tuple[DatasetFreshnessRecord, ...]:
+        canonical = validate_freshness_datasets(datasets)
+        return tuple(_FRESHNESS_BY_DATASET[name] for name in canonical)
+
+    def fetch_pt_stock_anomalies(
+        self,
+        *,
+        plant: str | None = None,
+        material_id: str | None = None,
+        snapshot_date: str | None = None,
+        expiring_within_days: int = 30,
+        max_rows: int = 50,
+    ) -> tuple[tuple[PtStockRecord, ...], bool]:
+        request = validate_stock_anomalies_request(
+            plant,
+            material_id,
+            snapshot_date,
+            expiring_within_days,
+            max_rows,
+        )
+        material_code = request["material_id"]
+        plant_code = request["plant"]
+        snapshot = request["snapshot_date"] or max(
+            (row.snapshot_date for row in _PT_STOCK_FIXTURES if row.snapshot_date), default=None
+        )
+        limit = request["max_rows"]
+        window = request["expiring_within_days"]
+        matched = [
+            record
+            for record in _PT_STOCK_FIXTURES
+            if (
+                material_code is None
+                or _record_material_matches(record.material_id, material_code)
+            )
+            and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and snapshot is not None and record.snapshot_date == snapshot
+            and classify_stock_anomaly_codes(
+                record, expiring_within_days=window
+            )
+        ]
+        matched.sort(key=lambda row: (
+            row.blocked_stock is None, -(row.blocked_stock or 0),
+            row.inspection_stock is None, -(row.inspection_stock or 0),
+            row.expiration_date or "", row.material_id or "", row.lot or "",
+            row.plant or "", row.storage_location or "",
+        ))
+        return _bounded(matched, limit)
+
+    def fetch_label_anomalies(
+        self,
+        *,
+        plant: str | None = None,
+        material_id: str | None = None,
+        lot: str | None = None,
+        work_order: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
+        request = validate_label_anomalies_request(
+            plant, material_id, lot, work_order, max_rows
+        )
+        plant_code = request["plant"]
+        material_code = request["material_id"]
+        lot_code = request["lot"]
+        work_code = request["work_order"]
+        limit = request["max_rows"]
+        matched = [
+            record
+            for record in _EMITTED_LABEL_FIXTURES
+            if (lot_code is None or record.traceable_lot == lot_code)
+            and (
+                material_code is None
+                or _record_material_matches(record.material_id, material_code)
+            )
+            and (work_code is None or record.work_order == work_code)
+            and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and classify_label_anomaly_codes(record)
+        ]
+        # Stable sorts apply the least significant SQL ordering keys first.
+        matched.sort(key=lambda row: (row.material_id or "", row.plant or ""))
+        matched.sort(key=lambda row: (row.manufacture_date or "", row.label_number or ""), reverse=True)
+        return _bounded(matched, limit)
+
+    def fetch_shoplogix_downtime(
+        self,
+        *,
+        window_start: str,
+        window_end: str,
+        plant: str | None = None,
+        area: str | None = None,
+        machine: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[ShoplogixDowntimeRecord, ...], bool]:
+        request = validate_downtime_pm_request(
+            window_start,
+            window_end,
+            "shoplogix",
+            plant,
+            area,
+            machine,
+            None,
+            max_rows,
+        )
+        limit = request["max_rows"]
+        groups = defaultdict(list)
+        for event in _SHOPLOGIX_EVENTS:
+            if not _in_window(request["window_start"], request["window_end"], event.day):
+                continue
+            if any((request[key] or "").lower() not in value.lower() for key, value in (
+                ("plant", event.plant), ("area", event.area), ("machine", event.machine)
+            )):
+                continue
+            key = (event.plant, event.area, event.machine, event.category, event.reason)
+            groups[key].append(event)
+        matched = [
+            ShoplogixDowntimeRecord(
+                *key,
+                total_duration=sum(event.duration for event in events),
+                total_occurrences=len(events),
+                date_min=min(event.day for event in events),
+                date_max=max(event.day for event in events),
+            )
+            for key, events in groups.items()
+        ]
+        matched.sort(
+            key=lambda item: (
+                item.total_duration is None,
+                -(item.total_duration or 0.0),
+                -(item.total_occurrences or 0),
+                item.plant or "",
+                item.process_area or "",
+                item.machine or "",
+                item.reason or "",
+                item.downtime_category or "",
+            )
+        )
+        return _bounded(matched, limit)
+
+    def fetch_sap_pm_orders(
+        self,
+        *,
+        window_start: str,
+        window_end: str,
+        plant: str | None = None,
+        equipment: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[SapPmOrderRecord, ...], bool]:
+        request = validate_downtime_pm_request(
+            window_start,
+            window_end,
+            "pm_orders",
+            plant,
+            None,
+            None,
+            equipment,
+            max_rows,
+        )
+        plant_code = request["plant"]
+        equipment_code = request["equipment"]
+        limit = request["max_rows"]
+        matched = [
+            record
+            for record in _SAP_PM_ORDER_FIXTURES
+            if _in_window(
+                request["window_start"],
+                request["window_end"],
+                record.start_date,
+            )
+            and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and (
+                equipment_code is None
+                or (record.equipment_id or "").casefold()
+                == equipment_code.casefold()
+            )
+        ]
+        matched.sort(
+            key=lambda item: (item.start_date or "", item.record_id or 0),
+            reverse=True,
+        )
+        return _bounded(matched, limit)
+
+    def fetch_sap_pm_notifications(
+        self,
+        *,
+        window_start: str,
+        window_end: str,
+        plant: str | None = None,
+        equipment: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[SapPmNotificationRecord, ...], bool]:
+        request = validate_downtime_pm_request(
+            window_start,
+            window_end,
+            "pm_notifications",
+            plant,
+            None,
+            None,
+            equipment,
+            max_rows,
+        )
+        plant_code = request["plant"]
+        equipment_code = request["equipment"]
+        limit = request["max_rows"]
+        matched = [
+            record
+            for record in _SAP_PM_NOTIFICATION_FIXTURES
+            if _in_window(
+                request["window_start"],
+                request["window_end"],
+                record.created_date,
+            )
+            and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and (
+                equipment_code is None
+                or (record.equipment_id or "").casefold()
+                == equipment_code.casefold()
+            )
+        ]
+        matched.sort(
+            key=lambda item: (item.created_date or "", item.record_id or 0),
+            reverse=True,
+        )
         return _bounded(matched, limit)

@@ -251,9 +251,51 @@ def _payload(reply):
     return json.loads(reply["result"]["content"][0]["text"])
 
 
-def test_stdio_demo_server_lists_and_calls_all_thirteen_tools():
+FRESHNESS = {
+    "jsonrpc": "2.0",
+    "id": 18,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_freshness_check",
+        "arguments": {"reference_date": "2026-02-01"},
+    },
+}
+STOCK_ANOMALIES = {
+    "jsonrpc": "2.0",
+    "id": 19,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_stock_anomalies",
+        "arguments": {"plant": "A060", "snapshot_date": "2026-01-15"},
+    },
+}
+LABEL_ANOMALIES = {
+    "jsonrpc": "2.0",
+    "id": 20,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_label_anomalies",
+        "arguments": {"plant": "A060"},
+    },
+}
+DOWNTIME_PM = {
+    "jsonrpc": "2.0",
+    "id": 21,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_downtime_pm",
+        "arguments": {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        },
+    },
+}
+
+
+def test_stdio_demo_server_lists_and_calls_all_seventeen_tools():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("SYNAPSE_LIVE_SQL", None)
+    env.pop("SYNAPSE_OPERATIONAL_LOGS", None)
     env.pop("SYNAPSE_REVEAL_SQL", None)
     env.pop("SYNAPSE_SERVER", None)
     env.pop("SYNAPSE_DATABASE", None)
@@ -291,6 +333,10 @@ def test_stdio_demo_server_lists_and_calls_all_thirteen_tools():
             "synapse_rim_stock",
             "synapse_labels_lookup",
             "synapse_contract_analyze",
+            "synapse_freshness_check",
+            "synapse_stock_anomalies",
+            "synapse_label_anomalies",
+            "synapse_downtime_pm",
         }
 
         fields = next(t for t in tools if t["name"] == "synapse_tables")["inputSchema"]["properties"]
@@ -409,6 +455,44 @@ def test_stdio_demo_server_lists_and_calls_all_thirteen_tools():
         assert contract["status"] == "ok"
         assert contract["read_only_safe"] is True
         assert contract["findings"] == []
+
+        _send(process, FRESHNESS)
+        freshness = _payload(_reply(process, 18))
+        assert freshness["status"] == "ok"
+        assert freshness["demo"] is True
+        assert len(freshness["datasets"]) == 7
+        assert freshness["summary_by_state"]
+
+        _send(process, STOCK_ANOMALIES)
+        stock = _payload(_reply(process, 19))
+        assert stock["status"] == "ok"
+        assert stock["demo"] is True
+        assert stock["records"]
+        assert stock["summary_by_anomaly_code"]
+
+        _send(process, LABEL_ANOMALIES)
+        labels_anomaly = _payload(_reply(process, 20))
+        assert labels_anomaly["status"] == "ok"
+        assert labels_anomaly["demo"] is True
+        assert labels_anomaly["records"]
+
+        _send(process, DOWNTIME_PM)
+        downtime = _payload(_reply(process, 21))
+        assert downtime["status"] == "ok"
+        assert downtime["demo"] is True
+        assert downtime["total_duration"] is not None
+        assert downtime["total_orders"] >= 1
+        assert downtime["total_notifications"] >= 1
+        encoded = json.dumps(downtime).lower()
+        for forbidden_field in (
+            "ernam",
+            "aenam",
+            "mcname1",
+            "mcstreet",
+            "namelist",
+            "user4",
+        ):
+            assert forbidden_field not in encoded
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

@@ -15,12 +15,25 @@ DEFAULT_SYNAPSE_ENDPOINT = f"{DEFAULT_SYNAPSE_SERVER}.sql.azuresynapse.net"
 
 SYNAPSE_LIVE_SQL_ENV = "SYNAPSE_LIVE_SQL"
 SYNAPSE_REVEAL_SQL_ENV = "SYNAPSE_REVEAL_SQL"
+SYNAPSE_OPERATIONAL_LOGS_ENV = "SYNAPSE_OPERATIONAL_LOGS"
 SYNAPSE_SERVER_ENV = "SYNAPSE_SERVER"
 SYNAPSE_DATABASE_ENV = "SYNAPSE_DATABASE"
 SYNAPSE_ODBC_DRIVER_ENV = "SYNAPSE_ODBC_DRIVER"
 
 ALLOWED_SCHEMAS = ("BW", "IND", "IND_GOLD")
 ALLOWED_TABLE_TYPES = ("ALL", "BASE TABLE", "VIEW")
+
+FRESHNESS_DATASETS = (
+    "vmb51",
+    "pt_stock",
+    "rim_stock",
+    "oh08",
+    "pt_consolidado",
+    "plan_compliance",
+    "shoplogix_paros",
+)
+DOWNTIME_PM_SOURCES = ("all", "shoplogix", "pm_orders", "pm_notifications")
+DOWNTIME_PM_MAX_DAYS = 31
 
 MB51_VIEW_SCOPES = {
     "all": "[IND].[vMB51]",
@@ -63,6 +76,11 @@ def live_sql_allowed(environ: Mapping[str, str] | None = None) -> bool:
 def reveal_sql_allowed(environ: Mapping[str, str] | None = None) -> bool:
     """True only when the local operator explicitly opted in to view SQL reveal."""
     return _truthy_env(SYNAPSE_REVEAL_SQL_ENV, environ)
+
+
+def operational_logs_allowed(environ: Mapping[str, str] | None = None) -> bool:
+    """True only when the local operator explicitly opted in to Shoplogix/SAP PM reads."""
+    return _truthy_env(SYNAPSE_OPERATIONAL_LOGS_ENV, environ)
 
 
 class SynapseQueryError(ValueError):
@@ -388,6 +406,63 @@ class EmittedLabelRecord:
     eligible_markets: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class DatasetFreshnessRecord:
+    dataset: str
+    source_object: str
+    latest_marker: str | None = None
+    marker_kind: str = "date"
+    row_present: bool = False
+
+
+@dataclass(frozen=True)
+class ShoplogixDowntimeRecord:
+    plant: str | None = None
+    process_area: str | None = None
+    machine: str | None = None
+    downtime_category: str | None = None
+    reason: str | None = None
+    total_duration: float | None = None
+    total_occurrences: int = 0
+    date_min: str | None = None
+    date_max: str | None = None
+
+
+@dataclass(frozen=True)
+class SapPmOrderRecord:
+    record_id: int | None = None
+    order_number: str | None = None
+    order_type: str | None = None
+    plant: str | None = None
+    equipment_id: str | None = None
+    equipment_text: str | None = None
+    short_text: str | None = None
+    phase: str | None = None
+    system_status: str | None = None
+    start_date: str | None = None
+    finish_date: str | None = None
+    work_center: str | None = None
+    activity_type: str | None = None
+
+
+@dataclass(frozen=True)
+class SapPmNotificationRecord:
+    record_id: int | None = None
+    order_number: str | None = None
+    plant: str | None = None
+    equipment_id: str | None = None
+    equipment_text: str | None = None
+    work_center: str | None = None
+    created_date: str | None = None
+    malfunction_start: str | None = None
+    malfunction_end: str | None = None
+    downtime_raw: str | None = None
+    breakdown: bool | None = None
+    system_status: str | None = None
+    damage_text: str | None = None
+    cause_group_text: str | None = None
+
+
 @runtime_checkable
 class CatalogSource(Protocol):
     """Read-only catalog port implemented by DemoCatalog and SynapseCatalog."""
@@ -539,3 +614,60 @@ class CatalogSource(Protocol):
         plant: str | None = None,
         max_rows: int = 50,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]: ...
+
+    def operational_logs_available(self) -> bool: ...
+
+    def fetch_dataset_freshness(
+        self, *, datasets: tuple[str, ...]
+    ) -> tuple[DatasetFreshnessRecord, ...]: ...
+
+    def fetch_pt_stock_anomalies(
+        self,
+        *,
+        plant: str | None = None,
+        material_id: str | None = None,
+        snapshot_date: str | None = None,
+        expiring_within_days: int = 30,
+        max_rows: int = 50,
+    ) -> tuple[tuple[PtStockRecord, ...], bool]: ...
+
+    def fetch_label_anomalies(
+        self,
+        *,
+        plant: str | None = None,
+        material_id: str | None = None,
+        lot: str | None = None,
+        work_order: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[EmittedLabelRecord, ...], bool]: ...
+
+    def fetch_shoplogix_downtime(
+        self,
+        *,
+        window_start: str,
+        window_end: str,
+        plant: str | None = None,
+        area: str | None = None,
+        machine: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[ShoplogixDowntimeRecord, ...], bool]: ...
+
+    def fetch_sap_pm_orders(
+        self,
+        *,
+        window_start: str,
+        window_end: str,
+        plant: str | None = None,
+        equipment: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[SapPmOrderRecord, ...], bool]: ...
+
+    def fetch_sap_pm_notifications(
+        self,
+        *,
+        window_start: str,
+        window_end: str,
+        plant: str | None = None,
+        equipment: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[SapPmNotificationRecord, ...], bool]: ...

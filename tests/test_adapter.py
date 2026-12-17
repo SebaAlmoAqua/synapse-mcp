@@ -593,3 +593,138 @@ def test_inventory_page_order(method, kwargs, ordering):
     catalog, _ = source(conn)
     getattr(catalog, method)(lot="L1", **kwargs)
     assert " ".join(conn.calls[-1][0].split()).endswith("ORDER BY " + ordering)
+
+
+LOG_ENV = dict(ENV, SYNAPSE_OPERATIONAL_LOGS="1")
+LOG_METHODS = ("fetch_shoplogix_downtime", "fetch_sap_pm_orders", "fetch_sap_pm_notifications")
+WINDOW = dict(window_start="2026-01-01", window_end="2026-02-01")
+
+
+def assert_safe_sql(sql):
+    for forbidden in ("Ernam", "Aenam", "AddrMcName1", "AddrMcStreet", "McName1", "McStreet",
+                      "NameList", "User4", "id_usuario", "Nombre_Usuario", "Usuario", "ESCAPE"):
+        assert forbidden.lower() not in sql.lower()
+
+
+@pytest.mark.parametrize("method", LOG_METHODS)
+@pytest.mark.parametrize("env", [ENV, {"SYNAPSE_OPERATIONAL_LOGS": "1"}, {}])
+def test_operational_gates_before_io(method, env):
+    catalog = a.SynapseCatalog(environ=env, odbc=Driver(), token_loader=lambda: pytest.fail("auth"))
+    assert catalog.operational_logs_available() is False
+    with pytest.raises(SourceUnavailable) as exc:
+        getattr(catalog, method)(**WINDOW)
+    if env == ENV:
+        assert "SYNAPSE_OPERATIONAL_LOGS" in str(exc.value)
+
+
+@pytest.mark.parametrize("method", LOG_METHODS)
+@pytest.mark.parametrize("start,end", [(None, None), ("2026-01-01", "2026-02-02")])
+def test_operational_window_required(method, start, end):
+    with pytest.raises(SynapseQueryError):
+        getattr(source(env=LOG_ENV)[0], method)(window_start=start, window_end=end)
+
+
+@pytest.mark.parametrize("method,args", [
+    ("fetch_dataset_freshness", {"datasets": ()}),
+    ("fetch_dataset_freshness", {"datasets": ("vmb51", "arbitrary")}),
+    ("fetch_pt_stock_anomalies", {}),
+    ("fetch_label_anomalies", {}),
+    *(("fetch_pt_stock_anomalies", dict(plant="CL01", expiring_within_days=d))
+      for d in (True, -1, 366, 1.5)),
+])
+def test_diagnostic_limits(method, args):
+    with pytest.raises(SynapseQueryError):
+        getattr(source()[0], method)(**args)
+
+
+def test_freshness_shared_cursor_and_null_markers():
+    from synapse_reader.contracts import FRESHNESS_DATASETS
+
+    conn = Connection(*[[(v,)] for v in (date(2026, 1, 1), None, 202612, None, None, None, None)])
+    records = source(conn, env=LOG_ENV)[0].fetch_dataset_freshness(datasets=FRESHNESS_DATASETS + ("vmb51",))
+    assert tuple(r.dataset for r in records) == FRESHNESS_DATASETS
+    assert records[0].latest_marker == "2026-01-01" and records[0].row_present
+    assert not records[1].row_present and records[1].latest_marker is None
+    assert records[2].marker_kind == "calmonth" and records[2].latest_marker == "202612"
+    assert len(conn.calls) == 8
+    for record, (sql, params) in zip(records, conn.calls[1:]):
+        assert_safe_sql(sql)
+        assert sql.startswith("SELECT MAX(") and not params
+        assert record.source_object == sql.split(" FROM ")[1].replace("[", "").replace("]", "")
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("method,args,row,bound,ordering", [
+    ("fetch_pt_stock_anomalies", dict(material_id="42", snapshot_date="2026-01-01"),
+     (None,) * 20 + (-1,) + (None,) * 8, ("42", PADDED, "2026-01-01", 30),
+     "[Stock_Bloqueado] DESC, [Stock_Inspección] DESC, [Fecha_Caducidad] ASC, "
+     "[Material] ASC, [Número_de_lote] ASC, [Centro] ASC, [Almacén] ASC"),
+    ("fetch_label_anomalies", dict(plant="CL01"), (None,) * 16 + ("R",) + (None,) * 21,
+     ("CL01",), "[Fe.fabricación] DESC, [N° Etiqueta] DESC, [Código SAP material] ASC, [Centro] ASC"),
+    ("fetch_shoplogix_downtime", dict(WINDOW, plant="CL", area="Line", machine="A%"),
+     ("CL", "Line", "A", "cat", "reason", 3.5, 2, None, None),
+     (*WINDOW.values(), "CL", "Line", "A%"), "SUM([api_duration]) DESC, SUM([api_occurences]) DESC, "
+     "[planta] ASC, [area_proceso] ASC, [maquina] ASC, [motivo] ASC, [categoria_detencion] ASC"),
+    ("fetch_sap_pm_orders", dict(WINDOW, plant="CL01", equipment="X1"),
+     (1,) + (None,) * 8 + (20260101, 20260230, None, None),
+     (20260101, 20260201, "CL01", "X1"), "[Gstrp] DESC, [Id] DESC"),
+    ("fetch_sap_pm_notifications", WINDOW,
+     (2,) + (None,) * 5 + (20260102, 0, 20260103, 3, "X", None, None, None),
+     (20260101, 20260201), "[Erdat] DESC, [Id] DESC"),
+])
+def test_diagnostic_pages(count, method, args, row, bound, ordering):
+    conn = Connection([row] * count)
+    catalog = source(conn, env=LOG_ENV)[0]
+    assert catalog.operational_logs_available() is True
+    records, truncated = getattr(catalog, method)(**args, max_rows=1)
+    record, = records
+    assert truncated is (count == 2)
+    sql, params = conn.calls[-1]
+    assert_safe_sql(sql)
+    assert "TOP (?)" in sql and conn.fetch_size == 2 and params == (2, *bound)
+    assert " ".join(sql.split()).endswith("ORDER BY " + ordering)
+    if method == "fetch_pt_stock_anomalies":
+        assert record.total_stock == -1
+        for field in ("Total_Stock", "Stock_Libre_utilización", "Stock_Inspección",
+                      "Stock_Transito", "Stock_Bloqueado"):
+            assert f"[{field}] < 0" in sql
+        assert "DATEADD(day, ?, [Fecha_Snapshot])" in sql
+    elif method == "fetch_label_anomalies":
+        assert record.restrictions == ("R",)
+        assert sql.count("NOT IN") == 1 and "'emitida'" in sql
+        for token in ("pend", "err", "rechaz", "bloq", "hold", "fail"):
+            assert f"CHARINDEX('{token}', LOWER(LTRIM(RTRIM(ISNULL([Status de envío], ''))))) > 0" in sql
+        assert sql.count("NULLIF(") >= 5
+    elif method == "fetch_shoplogix_downtime":
+        assert record.total_duration == 3.5 and record.total_occurrences == 2
+        assert "GROUP BY" in sql and sql.count("CHARINDEX(") == 3
+    elif method == "fetch_sap_pm_orders":
+        assert "[Gstrp] >= ? AND [Gstrp] < ?" in sql
+        assert record.start_date == "2026-01-01" and record.finish_date is None
+    else:
+        assert "[Erdat] >= ? AND [Erdat] < ?" in sql
+        assert record.created_date == "2026-01-02" and record.malfunction_start is None
+        assert record.malfunction_end == "2026-01-03" and record.breakdown is True
+
+
+def test_mixed_freshness_denied_before_authentication():
+    catalog = a.SynapseCatalog(environ=ENV, odbc=Driver(), token_loader=lambda: pytest.fail("auth"))
+    with pytest.raises(SourceUnavailable, match="SYNAPSE_OPERATIONAL_LOGS"):
+        catalog.fetch_dataset_freshness(datasets=("vmb51", "shoplogix_paros"))
+
+
+@pytest.mark.parametrize("method,args,code", [
+    ("fetch_pt_stock_anomalies", dict(plant="CL01", expiring_within_days=True), "invalid_expiring_days"),
+    ("fetch_shoplogix_downtime", dict(WINDOW, machine="a;b"), "invalid_machine"),
+    ("fetch_sap_pm_orders", dict(WINDOW, equipment="a b"), "invalid_equipment"),
+    ("fetch_sap_pm_notifications", dict(WINDOW, plant="a.b"), "invalid_plant"),
+])
+def test_adapter_diagnostic_validation(method, args, code):
+    with pytest.raises(SynapseQueryError) as exc:
+        getattr(source(env=LOG_ENV)[0], method)(**args)
+    assert exc.value.code == code
+
+
+def test_adapter_canonical_freshness():
+    records = source(Connection([(None,)]))[0].fetch_dataset_freshness(datasets=("VMB51", "vmb51"))
+    assert [record.dataset for record in records] == ["vmb51"]

@@ -9,9 +9,12 @@ import pytest
 
 from synapse_reader.contracts import (
     SYNAPSE_LIVE_SQL_ENV,
+    SYNAPSE_OPERATIONAL_LOGS_ENV,
     SYNAPSE_REVEAL_SQL_ENV,
     CatalogUnavailable,
     ColumnInfo,
+    DatasetFreshnessRecord,
+    EmittedLabelRecord,
     HarvestF5Record,
     LotAccountingRecord,
     MaterialMasterRecord,
@@ -19,10 +22,16 @@ from synapse_reader.contracts import (
     OrderStatusRecord,
     PlanComplianceRecord,
     PtLotSummaryRecord,
+    PtStockRecord,
+    SapPmNotificationRecord,
+    SapPmOrderRecord,
     SchemaObjectCount,
+    ShoplogixDowntimeRecord,
     SourceUnavailable,
     TableSummary,
     ViewDefinition,
+    live_sql_allowed,
+    operational_logs_allowed,
 )
 from synapse_reader.demo import DemoCatalog
 from synapse_reader.server import build_server
@@ -41,6 +50,10 @@ EXPECTED_TOOLS = {
     "synapse_rim_stock",
     "synapse_labels_lookup",
     "synapse_contract_analyze",
+    "synapse_freshness_check",
+    "synapse_stock_anomalies",
+    "synapse_label_anomalies",
+    "synapse_downtime_pm",
 }
 
 
@@ -78,6 +91,9 @@ class _UnavailableSource:
     database_name = "db"
 
     def live_available(self) -> bool:
+        return False
+
+    def operational_logs_available(self) -> bool:
         return False
 
     def schema_counts(self):
@@ -197,8 +213,29 @@ class _RaisingSource:
     def fetch_emitted_labels(self, **kwargs):
         raise self.exc
 
+    def operational_logs_available(self):
+        return True
 
-def test_lists_exactly_the_thirteen_read_only_catalog_tools():
+    def fetch_dataset_freshness(self, **kwargs):
+        raise self.exc
+
+    def fetch_pt_stock_anomalies(self, **kwargs):
+        raise self.exc
+
+    def fetch_label_anomalies(self, **kwargs):
+        raise self.exc
+
+    def fetch_shoplogix_downtime(self, **kwargs):
+        raise self.exc
+
+    def fetch_sap_pm_orders(self, **kwargs):
+        raise self.exc
+
+    def fetch_sap_pm_notifications(self, **kwargs):
+        raise self.exc
+
+
+def test_lists_exactly_the_seventeen_read_only_catalog_tools():
     server = build_server(DemoCatalog())
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
@@ -1151,10 +1188,10 @@ class _S2AvailableSource:
         )
 
 
-def test_s2_tool_list_contains_thirteen_tools():
+def test_s2_tool_list_contains_seventeen_tools():
     tools = asyncio.run(build_server(DemoCatalog()).list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
-    assert len(tools) == 13
+    assert len(tools) == 17
 
 
 def test_mb51_tool_demo_summary_detail_hides_id_usuario_and_enforces_cost_guards():
@@ -1556,3 +1593,534 @@ def test_contract_reports_unknown_schema(source):
                   {"sql_text": f"SELECT a FROM {source}"})
     assert "non_allowed_schema_reference" in result["findings"]
     assert not result["serverless_safe"]
+
+
+class _S3GateSource:
+    is_demo = False
+    server_name = "live-synapse"
+    database_name = "ondemand"
+
+    def __init__(self, environ: dict) -> None:
+        self._environ = environ
+        self.calls: list[tuple] = []
+
+    def live_available(self) -> bool:
+        return live_sql_allowed(self._environ)
+
+    def operational_logs_available(self) -> bool:
+        return live_sql_allowed(self._environ) and operational_logs_allowed(
+            self._environ
+        )
+
+    def fetch_dataset_freshness(self, *, datasets):
+        self.calls.append(("fetch_dataset_freshness", {"datasets": datasets}))
+        return (
+            DatasetFreshnessRecord(
+                dataset=datasets[0],
+                source_object="IND.vMB51",
+                latest_marker="2026-01-31",
+                marker_kind="date",
+                row_present=True,
+            ),
+        )
+
+    def fetch_pt_stock_anomalies(self, **kwargs):
+        self.calls.append(("fetch_pt_stock_anomalies", kwargs))
+        return (
+            (
+                PtStockRecord(
+                    snapshot_date="2026-01-15",
+                    material_id="10012345",
+                    base_uom="KG",
+                    blocked_stock=2.0,
+                    total_stock=2.0,
+                    expiration_date="2027-01-01",
+                ),
+            ),
+            False,
+        )
+
+    def fetch_label_anomalies(self, **kwargs):
+        self.calls.append(("fetch_label_anomalies", kwargs))
+        return (
+            (
+                EmittedLabelRecord(
+                    label_number="LBL-1",
+                    plant="A060",
+                    status="OK",
+                    material_id="10012345",
+                    net_weight_kg=10.0,
+                    restrictions=("QUARANTINE",),
+                ),
+            ),
+            False,
+        )
+
+    def fetch_shoplogix_downtime(self, **kwargs):
+        self.calls.append(("fetch_shoplogix_downtime", kwargs))
+        return (
+            (
+                ShoplogixDowntimeRecord(
+                    plant="A060",
+                    process_area="FILLET",
+                    machine="LINE-01",
+                    reason="BLADE_CHANGE",
+                    total_duration=12.5,
+                    total_occurrences=1,
+                ),
+            ),
+            False,
+        )
+
+    def fetch_sap_pm_orders(self, **kwargs):
+        self.calls.append(("fetch_sap_pm_orders", kwargs))
+        return (
+            (
+                SapPmOrderRecord(
+                    record_id=1,
+                    order_number="PM-1001",
+                    order_type="PM01",
+                    plant="A060",
+                    equipment_id="EQ-001",
+                    phase="RELEASED",
+                ),
+            ),
+            False,
+        )
+
+    def fetch_sap_pm_notifications(self, **kwargs):
+        self.calls.append(("fetch_sap_pm_notifications", kwargs))
+        return (
+            (
+                SapPmNotificationRecord(
+                    record_id=1,
+                    order_number="PM-1001",
+                    plant="A060",
+                    equipment_id="EQ-001",
+                    breakdown=True,
+                ),
+            ),
+            False,
+        )
+
+
+def test_freshness_check_demo_and_validation():
+    server = build_server(DemoCatalog())
+    payload = call(
+        server,
+        "synapse_freshness_check",
+        {"reference_date": "2026-02-01"},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert len(payload["datasets"]) == 7
+    assert payload["reference_date"] == "2026-02-01"
+    assert payload["summary_by_state"]
+
+    subset = call(
+        server,
+        "synapse_freshness_check",
+        {"datasets": ["rim_stock", "vmb51", "rim_stock"], "reference_date": "2026-02-01"},
+    )
+    assert [item["dataset"] for item in subset["datasets"]] == ["rim_stock", "vmb51"]
+
+    forbidden = build_server(_TraceForbiddenSource())
+    cases = [
+        ({"datasets": []}, "invalid_datasets"),
+        ({"datasets": ["unknown"]}, "invalid_datasets"),
+        ({"datasets": "vmb51", "reference_date": "2026-02-30"}, "invalid_date"),
+        ({"datasets": "vmb51", "reference_date": 1}, "invalid_date"),
+    ]
+    for arguments, expected_code in cases:
+        result = call(forbidden, "synapse_freshness_check", arguments)
+        assert result == {"error": expected_code, "detail": result["detail"]}
+
+    unavailable = call(
+        build_server(_UnavailableSource(), environ={}), "synapse_freshness_check", {}
+    )
+    assert unavailable["status"] == "source_unavailable"
+    assert unavailable["error"] == "source_unavailable"
+    assert unavailable["demo"] is False
+
+
+def test_stock_anomalies_tool_demo_and_validation():
+    server = build_server(DemoCatalog())
+    payload = call(
+        server,
+        "synapse_stock_anomalies",
+        {"plant": "a060", "snapshot_date": "2026-01-15", "expiring_within_days": 30},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["filters"]["plant"] == "A060"
+    assert payload["truncated"] is False
+    assert payload["records"]
+    assert "blocked_stock" in payload["summary_by_anomaly_code"]
+    assert "inspection_stock" in payload["summary_by_anomaly_code"]
+    assert payload["anomalous_totals_by_uom"]["KG"]["blocked_stock"] == 20.0
+
+    latest = call(
+        server,
+        "synapse_stock_anomalies",
+        {"material_id": "00010012345", "max_rows": 1},
+    )
+    assert latest["status"] == "ok"
+    assert latest["truncated"] is False
+    assert len(latest["records"]) == 1
+    assert "results_truncated" not in latest["findings"]
+
+    forbidden = build_server(_TraceForbiddenSource())
+    cases = [
+        ({}, "unbounded_query"),
+        ({"snapshot_date": "2026-01-15"}, "unbounded_query"),
+        ({"plant": "A060", "expiring_within_days": True}, "invalid_expiring_days"),
+        ({"plant": "A060", "expiring_within_days": 366}, "invalid_expiring_days"),
+        ({"plant": "A060", "expiring_within_days": "30"}, "invalid_expiring_days"),
+        ({"plant": "A060", "snapshot_date": "2026-02-30"}, "invalid_date"),
+        ({"plant": "A060", "max_rows": 0}, "invalid_limit"),
+        ({"plant": "A-060"}, "invalid_plant"),
+        ({"material_id": "0000"}, "invalid_material_id"),
+    ]
+    for arguments, expected_code in cases:
+        result = call(forbidden, "synapse_stock_anomalies", arguments)
+        assert result == {"error": expected_code, "detail": result["detail"]}
+
+    unavailable = call(
+        build_server(_UnavailableSource(), environ={}),
+        "synapse_stock_anomalies",
+        {"plant": "A060"},
+    )
+    assert unavailable["status"] == "source_unavailable"
+    assert unavailable["demo"] is False
+
+
+def test_label_anomalies_tool_demo_and_validation():
+    server = build_server(DemoCatalog())
+    payload = call(
+        server,
+        "synapse_label_anomalies",
+        {"plant": "a060"},
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["filters"]["plant"] == "A060"
+    assert payload["records"]
+    assert payload["summary_by_anomaly_code"]
+    assert payload["summary_by_material"]
+
+    by_lot = call(server, "synapse_label_anomalies", {"lot": "LOT-2026-0003"})
+    assert by_lot["status"] == "no_matching_evidence"
+
+    forbidden = build_server(_TraceForbiddenSource())
+    cases = [
+        ({}, "unbounded_query"),
+        ({"plant": "A060", "lot": "--"}, "invalid_lot"),
+        ({"plant": "A060", "work_order": "WO;1"}, "invalid_order_number"),
+        ({"plant": "A060", "material_id": "0000"}, "invalid_material_id"),
+        ({"plant": "A-060"}, "invalid_plant"),
+        ({"plant": "A060", "max_rows": "5"}, "invalid_limit"),
+    ]
+    for arguments, expected_code in cases:
+        result = call(forbidden, "synapse_label_anomalies", arguments)
+        assert result == {"error": expected_code, "detail": result["detail"]}
+
+    unavailable = call(
+        build_server(_UnavailableSource(), environ={}),
+        "synapse_label_anomalies",
+        {"plant": "A060"},
+    )
+    assert unavailable["status"] == "source_unavailable"
+    assert unavailable["demo"] is False
+
+
+def test_downtime_pm_demo_and_validation():
+    server = build_server(DemoCatalog())
+    payload = call(
+        server,
+        "synapse_downtime_pm",
+        {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "plant": "a060",
+        },
+    )
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["filters"]["plant"] == "A060"
+    assert payload["filters"]["source"] == "all"
+    assert payload["total_duration"] is not None
+    assert payload["total_orders"] >= 1
+    assert payload["total_notifications"] >= 1
+    assert payload["breakdown_count"] >= 1
+    encoded = json.dumps(payload).lower()
+    for forbidden_field in ("ernam", "aenam", "mcname1", "mcstreet", "namelist", "user4"):
+        assert forbidden_field not in encoded
+
+    shop_only = call(
+        server,
+        "synapse_downtime_pm",
+        {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "source": "shoplogix",
+        },
+    )
+    assert shop_only["status"] == "ok"
+    assert shop_only["total_orders"] == 0
+    assert shop_only["total_notifications"] == 0
+
+    forbidden = build_server(_TraceForbiddenSource())
+    cases = [
+        (
+            {"window_start": None, "window_end": None},
+            "invalid_window",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-02"},
+            "invalid_window",
+        ),
+        (
+            {
+                "window_start": "2026-01-01",
+                "window_end": "2026-02-01",
+                "source": "bogus",
+            },
+            "invalid_source",
+        ),
+        (
+            {
+                "window_start": "2026-01-01",
+                "window_end": "2026-02-01",
+                "area": "x;DROP",
+            },
+            "invalid_area",
+        ),
+        (
+            {
+                "window_start": "2026-01-01",
+                "window_end": "2026-02-01",
+                "machine": "M--1",
+            },
+            "invalid_machine",
+        ),
+        (
+            {
+                "window_start": "2026-01-01",
+                "window_end": "2026-02-01",
+                "equipment": "EQ--1",
+            },
+            "invalid_equipment",
+        ),
+        (
+            {
+                "window_start": "2026-01-01",
+                "window_end": "2026-02-01",
+                "max_rows": 101,
+            },
+            "invalid_limit",
+        ),
+    ]
+    for arguments, expected_code in cases:
+        result = call(forbidden, "synapse_downtime_pm", arguments)
+        assert result == {"error": expected_code, "detail": result["detail"]}
+
+
+def test_downtime_pm_dual_gate_requires_live_and_operational_logs():
+    window = {"window_start": "2026-01-01", "window_end": "2026-02-01"}
+    live_only = {SYNAPSE_LIVE_SQL_ENV: "1"}
+    source = _S3GateSource(live_only)
+    server = build_server(source, environ=live_only)
+    denied = call(server, "synapse_downtime_pm", window)
+    assert denied["status"] == "source_unavailable"
+    assert denied["error"] == "source_unavailable"
+    assert denied["demo"] is False
+    assert source.calls == []
+
+    for env in ({}, {SYNAPSE_OPERATIONAL_LOGS_ENV: "1"}):
+        denied_source = _S3GateSource(env)
+        denied = call(
+            build_server(denied_source, environ=env), "synapse_downtime_pm", window
+        )
+        assert denied["status"] == "source_unavailable"
+        assert denied["demo"] is False
+        assert denied_source.calls == []
+
+    both = {SYNAPSE_LIVE_SQL_ENV: "1", SYNAPSE_OPERATIONAL_LOGS_ENV: "1"}
+    allowed_source = _S3GateSource(both)
+    allowed = build_server(allowed_source, environ=both)
+    payload = call(allowed, "synapse_downtime_pm", {**window, "source": "all"})
+    assert payload["status"] == "ok"
+    assert payload["demo"] is False
+    assert [name for name, _ in allowed_source.calls] == [
+        "fetch_shoplogix_downtime",
+        "fetch_sap_pm_orders",
+        "fetch_sap_pm_notifications",
+    ]
+
+    orders_only_source = _S3GateSource(both)
+    orders = call(
+        build_server(orders_only_source, environ=both),
+        "synapse_downtime_pm",
+        {**window, "source": "pm_orders"},
+    )
+    assert orders["status"] == "ok"
+    assert [name for name, _ in orders_only_source.calls] == ["fetch_sap_pm_orders"]
+
+    freshness_source = _S3GateSource(live_only)
+    freshness = call(
+        build_server(freshness_source, environ=live_only),
+        "synapse_freshness_check",
+        {"datasets": "vmb51", "reference_date": "2026-02-01"},
+    )
+    assert freshness["status"] == "ok"
+    assert freshness["demo"] is False
+    assert ("fetch_dataset_freshness", {"datasets": ("vmb51",)}) in freshness_source.calls
+
+
+def test_s3_live_available_source_receives_canonical_arguments():
+    env = {SYNAPSE_LIVE_SQL_ENV: "1", SYNAPSE_OPERATIONAL_LOGS_ENV: "1"}
+    source = _S3GateSource(env)
+    server = build_server(source, environ=env)
+
+    stock = call(
+        server,
+        "synapse_stock_anomalies",
+        {
+            "plant": "a060",
+            "material_id": "00010012345",
+            "snapshot_date": "2026-01-15",
+            "expiring_within_days": 15,
+            "max_rows": 10,
+        },
+    )
+    assert stock["demo"] is False
+    assert (
+        "fetch_pt_stock_anomalies",
+        {
+            "plant": "A060",
+            "material_id": "10012345",
+            "snapshot_date": "2026-01-15",
+            "expiring_within_days": 15,
+            "max_rows": 10,
+        },
+    ) in source.calls
+
+    labels = call(
+        server,
+        "synapse_label_anomalies",
+        {
+            "plant": "a060",
+            "material_id": "00010012345",
+            "lot": "LOT-1",
+            "work_order": "40001234",
+            "max_rows": 15,
+        },
+    )
+    assert labels["demo"] is False
+    assert (
+        "fetch_label_anomalies",
+        {
+            "plant": "A060",
+            "material_id": "10012345",
+            "lot": "LOT-1",
+            "work_order": "40001234",
+            "max_rows": 15,
+        },
+    ) in source.calls
+
+    downtime = call(
+        server,
+        "synapse_downtime_pm",
+        {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "source": "all",
+            "plant": "a060",
+            "area": "Fillet Line 1",
+            "machine": "M-1",
+            "equipment": "EQ-001",
+            "max_rows": 20,
+        },
+    )
+    assert downtime["demo"] is False
+    assert (
+        "fetch_shoplogix_downtime",
+        {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "plant": "A060",
+            "area": "Fillet Line 1",
+            "machine": "M-1",
+            "max_rows": 20,
+        },
+    ) in source.calls
+    assert (
+        "fetch_sap_pm_orders",
+        {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "plant": "A060",
+            "equipment": "EQ-001",
+            "max_rows": 20,
+        },
+    ) in source.calls
+    assert (
+        "fetch_sap_pm_notifications",
+        {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "plant": "A060",
+            "equipment": "EQ-001",
+            "max_rows": 20,
+        },
+    ) in source.calls
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_error"),
+    [
+        (TimeoutError("SECRET-TIMEOUT-TEXT"), "source_timeout"),
+        (SourceUnavailable("SECRET-SOURCE-TEXT"), "source_unavailable"),
+        (CatalogUnavailable("SECRET-CATALOG-TEXT"), "source_error"),
+        (RuntimeError("SECRET-RUNTIME-TEXT"), "source_error"),
+    ],
+)
+def test_s3_tools_source_failures_are_classified_without_leaking_text(
+    exc, expected_error
+):
+    env = {SYNAPSE_LIVE_SQL_ENV: "1", SYNAPSE_OPERATIONAL_LOGS_ENV: "1"}
+    server = build_server(_RaisingSource(exc), environ=env)
+    payloads = [
+        call(server, "synapse_freshness_check", {}),
+        call(server, "synapse_stock_anomalies", {"plant": "A060"}),
+        call(server, "synapse_label_anomalies", {"plant": "A060"}),
+        call(
+            server,
+            "synapse_downtime_pm",
+            {"window_start": "2026-01-01", "window_end": "2026-02-01"},
+        ),
+    ]
+    for payload in payloads:
+        assert payload["error"] == expected_error
+        encoded = json.dumps(payload)
+        assert "SECRET" not in encoded
+        assert "Traceback" not in encoded
+
+
+def test_explicit_shoplogix_freshness_denied_without_fetch():
+    env = {SYNAPSE_LIVE_SQL_ENV: "1"}
+    source = _S3GateSource(env)
+    result = call(build_server(source, environ=env), "synapse_freshness_check",
+                  {"datasets": ["vmb51", "SHOPLOGIX_PAROS"]})
+    assert result["status"] == "source_unavailable" and result["demo"] is False
+    assert not source.calls
+
+
+def test_default_freshness_skips_operational_dataset():
+    env = {SYNAPSE_LIVE_SQL_ENV: "1"}
+    source = _S3GateSource(env)
+    result = call(build_server(source, environ=env), "synapse_freshness_check", {})
+    assert result["skipped_opt_in_datasets"] == ["shoplogix_paros"]
+    assert source.calls[0][1]["datasets"] == (
+        "vmb51", "pt_stock", "rim_stock", "oh08", "pt_consolidado", "plan_compliance"
+    )

@@ -1,18 +1,21 @@
 """MCP stdio server exposing the read-only Synapse serverless catalog.
 
-Thirteen read-only tools with no arbitrary SQL execution: four catalog metadata
-tools, four S1 SAP material/order/lot/product evidence tools, four S2 MB51
-movement, PT stock, RIM stock, and emitted-label evidence tools, plus the
-local static SQL contract analyzer. Run with ``--demo`` for the deterministic
-synthetic catalog. Live reads require the separate SYNAPSE_LIVE_SQL opt-in
-enforced by the adapter; view SQL reveal additionally requires
-SYNAPSE_REVEAL_SQL.
+Seventeen read-only tools with no arbitrary SQL execution: four catalog
+metadata tools, four S1 SAP material/order/lot/product evidence tools, four S2
+MB51 movement, PT stock, RIM stock, and emitted-label evidence tools, four S3
+freshness, PT stock anomaly, emitted-label anomaly, and Shoplogix/SAP PM
+downtime diagnostics tools, plus the local static SQL contract analyzer. Run
+with ``--demo`` for the deterministic synthetic catalog. Live reads require
+the separate SYNAPSE_LIVE_SQL opt-in enforced by the adapter; view SQL reveal
+additionally requires SYNAPSE_REVEAL_SQL, and Shoplogix/SAP PM operational
+diagnostics additionally require SYNAPSE_OPERATIONAL_LOGS.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+from datetime import date
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
@@ -43,6 +46,16 @@ from .contracts import (
     reveal_sql_allowed,
 )
 from .demo import DemoCatalog
+from .diagnostics import (
+    format_downtime_pm_response,
+    format_freshness_response,
+    format_label_anomalies_response,
+    format_stock_anomalies_response,
+    validate_downtime_pm_request,
+    validate_freshness_datasets,
+    validate_label_anomalies_request,
+    validate_stock_anomalies_request,
+)
 from .inventory_labels import (
     analyze_sql_contract,
     format_labels_response,
@@ -65,6 +78,7 @@ from .master_trace import (
     format_product_360_response,
     normalize_sap_material_id,
     validate_date_window,
+    validate_iso_date,
     validate_lot_code,
     validate_material_ids,
     validate_max_rows,
@@ -91,13 +105,22 @@ INSTRUCTIONS = (
     "lot, plant, or storage_location), synapse_rim_stock for RIM stock with "
     "fail-closed mixed-UOM aggregation (requires material_ids or plant), and "
     "synapse_labels_lookup for emitted-label evidence (requires label_number, "
-    "lot, sap_lot, material_id, or work_order). Use synapse_contract_analyze "
-    "for local static SQL contract analysis (read-only check, serverless "
-    "hygiene findings, and optional SHA-256 drift) with no database access. "
-    "There is no arbitrary SQL execution, no unbounded query, and no "
-    "user-identity or PII selection. Outside --demo, live reads require "
-    "SYNAPSE_LIVE_SQL=1; an unavailable source returns source_unavailable "
-    "with demo=false and never falls back to the synthetic demo catalog."
+    "lot, sap_lot, material_id, or work_order). Use synapse_freshness_check "
+    "for dataset marker freshness states, synapse_stock_anomalies for bounded "
+    "PT stock anomaly codes (requires plant or material_id), "
+    "synapse_label_anomalies for bounded emitted-label anomaly codes (requires "
+    "plant, material_id, lot, or work_order), and synapse_downtime_pm for "
+    "bounded Shoplogix and SAP PM downtime diagnostics (requires an explicit "
+    "date window of at most 31 days; user-identity and address fields are "
+    "never selected or returned). Use synapse_contract_analyze for local "
+    "static SQL contract analysis (read-only check, serverless hygiene "
+    "findings, and optional SHA-256 drift) with no database access. There is "
+    "no arbitrary SQL execution, no unbounded query, and no user-identity or "
+    "PII selection. Outside --demo, live reads require SYNAPSE_LIVE_SQL=1; "
+    "Shoplogix and SAP PM downtime diagnostics additionally require "
+    "SYNAPSE_OPERATIONAL_LOGS=1. An unavailable source returns "
+    "source_unavailable with demo=false and never falls back to the synthetic "
+    "demo catalog."
 )
 
 SOURCE_UNAVAILABLE_DETAIL = (
@@ -178,6 +201,9 @@ class _UnavailableCatalog:
     def live_available(self) -> bool:
         return False
 
+    def operational_logs_available(self) -> bool:
+        return False
+
     def schema_counts(self):
         raise SourceUnavailable()
 
@@ -226,6 +252,24 @@ class _UnavailableCatalog:
     def fetch_emitted_labels(self, **kwargs):
         raise SourceUnavailable()
 
+    def fetch_dataset_freshness(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_pt_stock_anomalies(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_label_anomalies(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_shoplogix_downtime(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_sap_pm_orders(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_sap_pm_notifications(self, **kwargs):
+        raise SourceUnavailable()
+
 
 def build_server(
     source: CatalogSource, *, environ: Mapping[str, str] | None = None
@@ -243,6 +287,21 @@ def build_server(
 
     def gate_open() -> bool:
         return bool(source.is_demo) or source.live_available()
+
+    catalog_source = source
+
+    def operational_gate_open() -> bool:
+        if bool(catalog_source.is_demo):
+            return True
+        if not catalog_source.live_available():
+            return False
+        probe = getattr(catalog_source, "operational_logs_available", None)
+        if not callable(probe):
+            return False
+        try:
+            return bool(probe())
+        except Exception:
+            return False
 
     def failure_payload(exc: BaseException) -> dict:
         if isinstance(exc, SynapseQueryError):
@@ -853,6 +912,205 @@ def build_server(
             records=records,
             truncated=truncated,
             demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Report bounded dataset marker freshness states (fresh, "
+            "stale_warning, stale_critical, future_marker, "
+            "empty_or_unavailable) for known datasets."
+        )
+    )
+    def synapse_freshness_check(
+        datasets: _OptionalIds = None,
+        reference_date: _OptionalString = None,
+    ) -> dict:
+        try:
+            canonical = validate_freshness_datasets(datasets)
+            reference = (
+                date.today()
+                if reference_date is None
+                else validate_iso_date(reference_date, "reference_date")
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        skipped = "shoplogix_paros" in canonical and not operational_gate_open()
+        if skipped:
+            if datasets is not None:
+                return unavailable_payload()
+            canonical = tuple(key for key in canonical if key != "shoplogix_paros")
+        try:
+            records = source.fetch_dataset_freshness(datasets=canonical)
+        except Exception as exc:
+            return failure_payload(exc)
+        result = format_freshness_response(
+            records=records,
+            reference_date=reference,
+            demo=bool(source.is_demo),
+        )
+        if skipped:
+            result["skipped_opt_in_datasets"] = ["shoplogix_paros"]
+        return result
+
+    @server.tool(
+        description=(
+            "Classify bounded PT stock anomaly rows (negative, blocked, "
+            "inspection, expired, expiring soon) with fail-closed per-UOM "
+            "totals; requires plant or material_id."
+        )
+    )
+    def synapse_stock_anomalies(
+        plant: _OptionalString = None,
+        material_id: _OptionalString = None,
+        snapshot_date: _OptionalString = None,
+        expiring_within_days: _ToolInt = 30,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_stock_anomalies_request(
+                plant,
+                material_id,
+                snapshot_date,
+                expiring_within_days,
+                max_rows,
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            records, truncated = source.fetch_pt_stock_anomalies(**filters)
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_stock_anomalies_response(
+            records=records,
+            filters=filters,
+            expiring_within_days=filters["expiring_within_days"],
+            truncated=truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Classify bounded emitted-label anomaly rows (restrictions, "
+            "missing or invalid weight, status, shipping) and summarize by "
+            "anomaly code and material; requires plant, material_id, lot, or "
+            "work_order."
+        )
+    )
+    def synapse_label_anomalies(
+        plant: _OptionalString = None,
+        material_id: _OptionalString = None,
+        lot: _OptionalString = None,
+        work_order: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_label_anomalies_request(
+                plant, material_id, lot, work_order, max_rows
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            records, truncated = source.fetch_label_anomalies(**filters)
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_label_anomalies_response(
+            filters=filters,
+            records=records,
+            truncated=truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Summarize bounded Shoplogix downtime and SAP PM orders and "
+            "notifications for an explicit half-open window of at most 31 "
+            "days. Outside --demo, requires both live SQL and operational log "
+            "opt-in; user-identity and address fields are never returned."
+        )
+    )
+    def synapse_downtime_pm(
+        window_start: _OptionalString,
+        window_end: _OptionalString,
+        source: _ToolString = "all",
+        plant: _OptionalString = None,
+        area: _OptionalString = None,
+        machine: _OptionalString = None,
+        equipment: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_downtime_pm_request(
+                window_start,
+                window_end,
+                source,
+                plant,
+                area,
+                machine,
+                equipment,
+                max_rows,
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not operational_gate_open():
+            return unavailable_payload()
+        try:
+            shoplogix_records = ()
+            shoplogix_truncated = False
+            pm_order_records = ()
+            pm_orders_truncated = False
+            pm_notification_records = ()
+            pm_notifications_truncated = False
+            selected = filters["source"]
+            if selected in ("all", "shoplogix"):
+                shoplogix_records, shoplogix_truncated = (
+                    catalog_source.fetch_shoplogix_downtime(
+                        window_start=filters["window_start"],
+                        window_end=filters["window_end"],
+                        plant=filters["plant"],
+                        area=filters["area"],
+                        machine=filters["machine"],
+                        max_rows=filters["max_rows"],
+                    )
+                )
+            if selected in ("all", "pm_orders"):
+                pm_order_records, pm_orders_truncated = (
+                    catalog_source.fetch_sap_pm_orders(
+                        window_start=filters["window_start"],
+                        window_end=filters["window_end"],
+                        plant=filters["plant"],
+                        equipment=filters["equipment"],
+                        max_rows=filters["max_rows"],
+                    )
+                )
+            if selected in ("all", "pm_notifications"):
+                pm_notification_records, pm_notifications_truncated = (
+                    catalog_source.fetch_sap_pm_notifications(
+                        window_start=filters["window_start"],
+                        window_end=filters["window_end"],
+                        plant=filters["plant"],
+                        equipment=filters["equipment"],
+                        max_rows=filters["max_rows"],
+                    )
+                )
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_downtime_pm_response(
+            shoplogix_records=shoplogix_records,
+            pm_order_records=pm_order_records,
+            pm_notification_records=pm_notification_records,
+            filters=filters,
+            truncated=bool(
+                shoplogix_truncated
+                or pm_orders_truncated
+                or pm_notifications_truncated
+            ),
+            demo=bool(catalog_source.is_demo),
         )
 
     @server.tool(

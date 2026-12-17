@@ -15,6 +15,12 @@ from contextlib import closing, contextmanager
 from datetime import date
 from decimal import Decimal
 
+from .diagnostics import (
+    AFFIRMATIVE_LABEL_STATUSES, SHIPPING_PENDING_TOKENS,
+    validate_freshness_datasets, validate_expiring_days, validate_downtime_pm_source,
+    validate_filter_text, validate_equipment_id, validate_stock_anomalies_request,
+    validate_label_anomalies_request, validate_downtime_pm_request,
+)
 from .inventory_labels import (
     validate_mb51_view_scope, validate_mb51_mode, validate_storage_location,
     validate_movement_type, validate_reservation_id, validate_calmonth, validate_label_number,
@@ -34,6 +40,8 @@ from .catalog import (
 )
 from .contracts import (
     MB51_VIEW_SCOPES, KEY_LABEL_MARKETS,
+    DatasetFreshnessRecord, ShoplogixDowntimeRecord, SapPmOrderRecord,
+    SapPmNotificationRecord, operational_logs_allowed,
     Mb51SummaryRecord, Mb51MovementRecord, PtStockRecord, RimStockRecord, EmittedLabelRecord,
     DEFAULT_SYNAPSE_DATABASE,
     DEFAULT_SYNAPSE_SERVER, SYNAPSE_DATABASE_ENV, SYNAPSE_ODBC_DRIVER_ENV,
@@ -235,7 +243,7 @@ def _inventory_filters(material_column, request, fields):
         filters.append(f"{material_column} IN (?, ?)")
         params.extend((material, pad_sap_material_id(material)))
     for column, key in fields:
-        if request[key] is not None:
+        if request.get(key) is not None:
             filters.append(f"{column} = ?")
             params.append(request[key])
     return " AND ".join(filters), params
@@ -275,6 +283,45 @@ def _label_record(row):
         if (_text(flag) or "").strip().casefold() in _AFFIRMATIVE_MARKET_FLAGS
     )
     return EmittedLabelRecord(*fields[:16], restrictions, *fields[21:], markets)
+
+
+_FRESHNESS = {
+    "vmb51": ("IND.vMB51", "date", "SELECT MAX([fecha_contabilizacion]) FROM [IND].[vMB51]"),
+    "pt_stock": ("BW.vStock_PT_Acuicola_OH20", "date",
+                 "SELECT MAX([Fecha_Snapshot]) FROM [BW].[vStock_PT_Acuicola_OH20]"),
+    "rim_stock": ("BW.vInformeStockRIM_OH13", "calmonth",
+                  "SELECT MAX([CALMONTH]) FROM [BW].[vInformeStockRIM_OH13]"),
+    "oh08": ("IND.vListaMateriales_OH08", "date",
+             "SELECT MAX([Fecha_de_contabilización]) FROM [IND].[vListaMateriales_OH08]"),
+    "pt_consolidado": ("IND.vPT_Consolidado", "date",
+                       "SELECT MAX([Fecha de contabilización]) FROM [IND].[vPT_Consolidado]"),
+    "plan_compliance": ("BW.vCumplimientoPlanProd_OH11", "date",
+                        "SELECT MAX([Fecha_de_contabilización]) FROM [BW].[vCumplimientoPlanProd_OH11]"),
+    "shoplogix_paros": ("IND_GOLD.SHOPLOGIX_FACT_PAROS", "date",
+                        "SELECT MAX(TRY_CONVERT(date, [fecha])) FROM [IND_GOLD].[SHOPLOGIX_FACT_PAROS]"),
+}
+
+
+def _sap_date(value):
+    digits = str(value)
+    if not re.fullmatch(r"[0-9]{8}", digits):
+        return None
+    try:
+        return date(int(digits[:4]), int(digits[4:6]), int(digits[6:])).isoformat()
+    except ValueError:
+        return None
+
+
+def _pm_record(record_type, row):
+    fields = [_text(value) for value in row]
+    fields[0] = int(row[0]) if row[0] is not None else None
+    if record_type is SapPmOrderRecord:
+        fields[9:11] = map(_sap_date, row[9:11])
+    else:
+        fields[6:9] = map(_sap_date, row[6:9])
+        flag = (fields[10] or "").strip().lower()
+        fields[10] = None if row[10] is None else flag in {"x", "1", "true"}
+    return record_type(*fields)
 
 
 class SynapseCatalog(CatalogSource):
@@ -626,15 +673,39 @@ class SynapseCatalog(CatalogSource):
         self._require_live()
         request = validate_pt_stock_request(material_id, lot, plant, storage_location,
                                             snapshot_date, max_rows)
+        return self._pt_page(request, max_rows)
+
+    def fetch_pt_stock_anomalies(self, *, plant=None, material_id=None, snapshot_date=None,
+                                 expiring_within_days=30, max_rows=50
+                                 ) -> tuple[tuple[PtStockRecord, ...], bool]:
+        self._require_live()
+        request = validate_stock_anomalies_request(
+            plant, material_id, snapshot_date, expiring_within_days, max_rows
+        )
+        return self._pt_page(request, request["max_rows"], request["expiring_within_days"])
+
+    def _pt_page(self, request, max_rows, expiry_days=None):
         where, params = _inventory_filters("[Material]", request, (
             ("[Número_de_lote]", "lot"),
             ("[Centro]", "plant"),
             ("[Almacén]", "storage_location"),
         ))
         snapshot = "(SELECT MAX(x.[Fecha_Snapshot]) FROM [BW].[vStock_PT_Acuicola_OH20] AS x)"
-        if snapshot_date is not None:
+        if request["snapshot_date"] is not None:
             snapshot = "CAST(? AS date)"
             params.append(request["snapshot_date"])
+        where += f" AND [Fecha_Snapshot] = {snapshot}"
+        order = """[Total_Stock] DESC, [Material] ASC, [Número_de_lote] ASC,
+                [Centro] ASC, [Almacén] ASC, [Estado_del_Lote] ASC, [Fecha_Caducidad] ASC"""
+        if expiry_days is not None:
+            where += """ AND ([Stock_Bloqueado] > 0 OR [Stock_Inspección] > 0 OR [Total_Stock] < 0
+                OR [Stock_Libre_utilización] < 0 OR [Stock_Inspección] < 0
+                OR [Stock_Transito] < 0 OR [Stock_Bloqueado] < 0
+                OR ([Fecha_Caducidad] IS NOT NULL
+                    AND [Fecha_Caducidad] <= DATEADD(day, ?, [Fecha_Snapshot])))"""
+            params.append(expiry_days)
+            order = """[Stock_Bloqueado] DESC, [Stock_Inspección] DESC, [Fecha_Caducidad] ASC,
+                [Material] ASC, [Número_de_lote] ASC, [Centro] ASC, [Almacén] ASC"""
         sql = f"""
             SELECT TOP (?) [Fecha_Snapshot], [Centro], [Centro_Texto], [Almacén],
                 [Almacén_Texto], [Material], [Material_Texto], [Número_de_lote],
@@ -645,9 +716,8 @@ class SynapseCatalog(CatalogSource):
                 [Stock_Inspección], [Stock_Transito], [Stock_Bloqueado], [Total_Stock_CJ],
                 [Stock_Inspección_CJ], [Stock_Transito_CJ], [Stock_Bloqueado_CJ]
             FROM [BW].[vStock_PT_Acuicola_OH20]
-            WHERE {where} AND [Fecha_Snapshot] = {snapshot}
-            ORDER BY [Total_Stock] DESC, [Material] ASC, [Número_de_lote] ASC,
-                [Centro] ASC, [Almacén] ASC, [Estado_del_Lote] ASC, [Fecha_Caducidad] ASC
+            WHERE {where}
+            ORDER BY {order}
         """
         return self._trace_page(sql, params, max_rows, PtStockRecord, range(20, 29))
 
@@ -696,6 +766,15 @@ class SynapseCatalog(CatalogSource):
         self._require_live()
         request = validate_labels_request(label_number, lot, sap_lot, material_id,
                                           work_order, plant, max_rows)
+        return self._label_page(request, max_rows)
+
+    def fetch_label_anomalies(self, *, plant=None, material_id=None, lot=None, work_order=None,
+                              max_rows=50) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
+        self._require_live()
+        request = validate_label_anomalies_request(plant, material_id, lot, work_order, max_rows)
+        return self._label_page(request, max_rows, anomalies=True)
+
+    def _label_page(self, request, max_rows, *, anomalies=False):
         where, params = _inventory_filters("[Código SAP material]", request, (
             ("[N° Etiqueta]", "label_number"),
             ("[Lote Trazable]", "lot"),
@@ -703,6 +782,22 @@ class SynapseCatalog(CatalogSource):
             ("[Orden Trabajo]", "work_order"),
             ("[Centro]", "plant"),
         ))
+        order = "[N° Etiqueta] ASC"
+        if anomalies:
+            restrictions = " OR ".join(
+                f"NULLIF(LTRIM(RTRIM(ISNULL([Restricción {n}], ''))), '') IS NOT NULL"
+                for n in range(1, 6)
+            )
+            weight = "TRY_CONVERT(float, REPLACE([Peso Neto real de la Caja], ',', '.'))"
+            statuses = ", ".join(f"'{value}'" for value in sorted(AFFIRMATIVE_LABEL_STATUSES))
+            shipping = "LOWER(LTRIM(RTRIM(ISNULL([Status de envío], ''))))"
+            shipping_flags = " OR ".join(
+                f"CHARINDEX('{token}', {shipping}) > 0" for token in SHIPPING_PENDING_TOKENS
+            )
+            where += f""" AND ({restrictions} OR {weight} IS NULL OR {weight} <= 0
+                OR LOWER(LTRIM(RTRIM(ISNULL([Estado], '')))) NOT IN ('', {statuses})
+                OR {shipping_flags})"""
+            order = "[Fe.fabricación] DESC, [N° Etiqueta] DESC, [Código SAP material] ASC, [Centro] ASC"
         markets = ", ".join(f"[{market}]" for market in KEY_LABEL_MARKETS)
         sql = f"""
             SELECT TOP (?) [N° Etiqueta], [Centro], [Estado], [Código SAP material],
@@ -714,8 +809,95 @@ class SynapseCatalog(CatalogSource):
                 [N° Transporte], [Orden Trabajo], [Status de envío], [Código de embalaje superior],
                 [Envases por Embalaje], [Pedido], [Referencia PO], {markets}
             FROM [IND].[vZPR_CONSULTA_ETIQ_N]
-            WHERE {where} ORDER BY [N° Etiqueta] ASC
+            WHERE {where} ORDER BY {order}
         """
         limit = validate_max_rows(max_rows) + 1
         rows = self._read_rows(sql, (limit, *params), limit)
         return tuple(_label_record(row) for row in rows[:max_rows]), len(rows) > max_rows
+
+    def operational_logs_available(self) -> bool:
+        return self.live_available() and operational_logs_allowed(self._environ)
+
+    def fetch_dataset_freshness(self, *, datasets: tuple[str, ...]) -> tuple[DatasetFreshnessRecord, ...]:
+        self._require_live()
+        datasets = validate_freshness_datasets(datasets)
+        if "shoplogix_paros" in datasets and not self.operational_logs_available():
+            raise SourceUnavailable(
+                "source_unavailable", "Dataset shoplogix_paros requires SYNAPSE_OPERATIONAL_LOGS opt-in"
+            )
+        records = []
+        with self._cursor() as cursor:
+            for key in datasets:
+                name, kind, sql = _FRESHNESS[key]
+                cursor.execute(sql)
+                marker = cursor.fetchone()[0]
+                records.append(DatasetFreshnessRecord(key, name, _text(marker), kind, marker is not None))
+        return tuple(records)
+
+    def _operational_request(self, start, end, source, **filters):
+        self._require_live()
+        if not operational_logs_allowed(self._environ):
+            raise SourceUnavailable("source_unavailable", "Operational logs require SYNAPSE_OPERATIONAL_LOGS opt-in")
+        return validate_downtime_pm_request(start, end, source, **filters)
+
+    def fetch_shoplogix_downtime(self, *, window_start, window_end, plant=None, area=None,
+                                 machine=None, max_rows=50
+                                 ) -> tuple[tuple[ShoplogixDowntimeRecord, ...], bool]:
+        request = self._operational_request(
+            window_start, window_end, "shoplogix", plant=plant, area=area, machine=machine, max_rows=max_rows
+        )
+        filters, params = [], []
+        _add_dates(filters, params, "TRY_CONVERT(date, [fecha])", request["window_start"], request["window_end"])
+        for column, key in (("planta", "plant"), ("area_proceso", "area"), ("maquina", "machine")):
+            fragment = request[key]
+            if fragment is not None:
+                filters.append(f"CHARINDEX(LOWER(?), LOWER([{column}])) > 0")
+                params.append(fragment)
+        sql = f"""
+            SELECT TOP (?) [planta], [area_proceso], [maquina], [categoria_detencion], [motivo],
+                SUM([api_duration]), SUM([api_occurences]),
+                MIN(TRY_CONVERT(date, [fecha])), MAX(TRY_CONVERT(date, [fecha]))
+            FROM [IND_GOLD].[SHOPLOGIX_FACT_PAROS]
+            WHERE {" AND ".join(filters)}
+            GROUP BY [planta], [area_proceso], [maquina], [categoria_detencion], [motivo]
+            ORDER BY SUM([api_duration]) DESC, SUM([api_occurences]) DESC,
+                [planta] ASC, [area_proceso] ASC, [maquina] ASC, [motivo] ASC, [categoria_detencion] ASC
+        """
+        return self._trace_page(sql, params, max_rows, ShoplogixDowntimeRecord, (5,), (6,))
+
+    def fetch_sap_pm_orders(self, *, window_start, window_end, plant=None, equipment=None,
+                            max_rows=50) -> tuple[tuple[SapPmOrderRecord, ...], bool]:
+        sql = """
+            SELECT TOP (?) [Id], [Aufnr], [Auart], [Iwerk], [Equnr], [Eqktx], [Ktext],
+                [Iphas], [IAstatex], [Gstrp], [Gltrp], [Arbpl], [Ilart]
+            FROM [IND].[sapPM_IW39] WHERE [Gstrp] >= ? AND [Gstrp] < ?
+        """
+        return self._pm_page(sql, "[Gstrp]", SapPmOrderRecord, window_start, window_end,
+                             plant, equipment, max_rows)
+
+    def fetch_sap_pm_notifications(self, *, window_start, window_end, plant=None, equipment=None,
+                                   max_rows=50) -> tuple[tuple[SapPmNotificationRecord, ...], bool]:
+        sql = """
+            SELECT TOP (?) [Id], [Aufnr], [Iwerk], [Equnr], [Eqktx], [Arbpl], [Erdat],
+                [Ausvn], [Ausbs], [Eauszt], [Msaus], [IQstatex], [Ktxtcd], [Ktxtgr]
+            FROM [IND].[sapPM_IW29] WHERE [Erdat] >= ? AND [Erdat] < ?
+        """
+        return self._pm_page(sql, "[Erdat]", SapPmNotificationRecord, window_start, window_end,
+                             plant, equipment, max_rows)
+
+    def _pm_page(self, sql, date_column, record_type, start, end, plant, equipment, max_rows):
+        source = "pm_orders" if record_type is SapPmOrderRecord else "pm_notifications"
+        request = self._operational_request(
+            start, end, source, plant=plant, equipment=equipment, max_rows=max_rows
+        )
+        window = request["window_start"], request["window_end"]
+        limit = request["max_rows"] + 1
+        params = [limit, *(int(day.replace("-", "")) for day in window)]
+        for column, key in (("Iwerk", "plant"), ("Equnr", "equipment")):
+            fragment = request[key]
+            if fragment is not None:
+                sql += f" AND [{column}] = ?"
+                params.append(fragment)
+        sql += f" ORDER BY {date_column} DESC, [Id] DESC"
+        rows = self._read_rows(sql, params, limit)
+        return tuple(_pm_record(record_type, row) for row in rows[:max_rows]), len(rows) > max_rows
