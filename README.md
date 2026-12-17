@@ -1,13 +1,15 @@
 # Synapse Reader MCP (`synapse-mcp`)
 
 Read-only Azure Synapse Serverless SQL access exposed over MCP stdio. The
-server exposes eight bounded tools: four catalog metadata tools
+server exposes thirteen bounded tools: four catalog metadata tools
 (`synapse_catalog_status`, `synapse_tables`, `synapse_columns`,
-`synapse_view_definition`) for the allowed schemas `BW`, `IND`, and `IND_GOLD`,
-plus four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
-`synapse_lot_trace`, `synapse_product_360`) with strict Serverless cost-guards.
-There is no arbitrary SQL execution endpoint and no user-identity or PII data
-access.
+`synapse_view_definition`) for the allowed schemas `BW`, `IND`, and `IND_GOLD`;
+four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
+`synapse_lot_trace`, `synapse_product_360`); four S2 inventory and label tools
+(`synapse_mb51_movements`, `synapse_pt_stock`, `synapse_rim_stock`,
+`synapse_labels_lookup`); and the local static SQL contract analyzer
+(`synapse_contract_analyze`) with strict Serverless cost-guards. There is no
+arbitrary SQL execution endpoint and no user-identity or PII data access.
 
 ## Architecture
 
@@ -22,6 +24,7 @@ flowchart LR
     C[MCP Client] -->|JSON-RPC over stdio| S[synapse_reader.server]
     S --> V[Pure catalog validation + views<br/>catalog.py]
     S --> T[Pure S1 validation + views<br/>master_trace.py]
+    S --> I[Pure S2 inventory, labels<br/>and SQL guard<br/>inventory_labels.py]
     S --> P{{CatalogSource port<br/>contracts.py}}
     P --> D[DemoCatalog<br/>demo.py]
     P --> A[SynapseCatalog<br/>adapter.py]
@@ -34,12 +37,15 @@ flowchart LR
   SQL reference extraction, and catalog response formatters. No I/O.
 - `synapse_reader/master_trace.py`: pure S1 material, order, lot trace, and
   product 360 validators, cost-guards, and response formatters. No I/O.
-- `synapse_reader/demo.py`: deterministic synthetic catalog and S1 evidence
+- `synapse_reader/inventory_labels.py`: pure S2 MB51, PT stock, RIM stock,
+  emitted-label validators, fail-closed mixed-UOM response formatters, and the
+  static SQL contract analyzer. No I/O.
+- `synapse_reader/demo.py`: deterministic synthetic catalog and S1/S2 evidence
   fixtures for `--demo` and tests.
 - `synapse_reader/adapter.py`: live read-only ODBC adapter for Synapse
   Serverless SQL using an Entra ID access token and read-only connection
   intent.
-- `synapse_reader/server.py`: MCP stdio server exposing the eight tools.
+- `synapse_reader/server.py`: MCP stdio server exposing the thirteen tools.
 
 ## Tools
 
@@ -115,6 +121,65 @@ source is absent or PT/plan results are truncated. Check each section's `truncat
 flag before using totals. The default is 90 days including today; explicit
 windows are limited to 90 days with an exclusive end date.
 
+### `synapse_mb51_movements(window_start, window_end, view_scope="all", mode="summary", material_id=None, lot=None, plant=None, storage_location=None, movement_type=None, order_number=None, reservation_id=None, max_rows=50)`
+
+Summarizes or details bounded MB51 movements across `all`, `consumptions`,
+`receipts`, or `transfers` scopes. Serverless cost-guards: an explicit
+half-open window is mandatory and capped at 90 days for `summary` or 31 days
+for `detail`, plus at least one narrowing filter (`material_id`, `lot`,
+`plant`, `storage_location`, `movement_type`, `order_number`, or
+`reservation_id`); otherwise requests return `error: "invalid_window"` or
+`"unbounded_query"`. `summary_by_movement_type` groups counts and finite sums
+by `(movement_type, base_uom)` and never sums across mixed base units. The
+`id_usuario` user-identity column is never selected or returned. Truncation is
+reported via `truncated` and `results_truncated`.
+
+### `synapse_pt_stock(material_id=None, lot=None, plant=None, storage_location=None, snapshot_date=None, max_rows=50)`
+
+Reads bounded PT stock snapshot rows. Requires at least one filter
+(`material_id`, `lot`, `plant`, or `storage_location`); accepts an optional
+strict ISO `snapshot_date` (`YYYY-MM-DD`). Computes finite totals for
+`total_stock`, `free_stock`, `inspection_stock`, `transit_stock`,
+`blocked_stock`, `total_cases`, `blocked_cases`, `inspection_cases`, and
+`transit_cases`, preserving `None` when no finite values exist. When multiple
+non-empty `base_uom` values appear, `mixed_uom` is true, `totals_by_uom`
+contains per-unit totals, cross-UOM quantity totals are set to `None`, and
+finding `mixed_base_uom` is emitted. Findings also include
+`blocked_stock_present`, `inspection_stock_present`, and `results_truncated`.
+
+### `synapse_rim_stock(material_ids=None, plant=None, storage_location=None, calmonth=None, max_rows=50)`
+
+Reads bounded RIM stock rows. Requires `material_ids` or `plant`; accepts an
+optional `YYYYMM` `calmonth` (200001–210012) and up to 36 material IDs.
+Groups rows per material, suppresses blank-UOM rows from unit totals, and fails
+closed on mixed base units: when surviving rows for a material mix `base_uom`,
+`unit_conflict` is true, `base_uom`, `free_stock`, and `transit_stock` are
+`None`, and finding `mixed_base_uom` is emitted. Truncation is reported via
+`truncated` and `results_truncated`.
+
+### `synapse_labels_lookup(label_number=None, lot=None, sap_lot=None, material_id=None, work_order=None, plant=None, max_rows=50)`
+
+Looks up bounded emitted-label evidence. Requires at least one of
+`label_number`, `lot`, `sap_lot`, `material_id`, or `work_order`. Summarizes
+`total_labels`, `total_net_weight_kg` (preserving `None` when no finite weights
+exist), `summary_by_status`, `summary_by_shipping_status`,
+`certifications_present` (`global_gap`, `asc`, `bap` counts),
+`restrictions_present`, and `eligible_markets`. Emits findings
+`restrictions_present`, `missing_net_weight`, and `results_truncated`.
+
+### `synapse_contract_analyze(sql_text, expected_sha256=None)`
+
+Pure local static analyzer for caller-supplied SQL text; it works even without
+`SYNAPSE_LIVE_SQL=1` and never executes SQL or touches the catalog source. Uses
+comment- and literal-aware tokenization to verify a single read-only
+`SELECT`/`WITH` statement (rejecting DML/DDL keywords and multi-statement `;`
+separators), compute SQL length and SHA-256 with optional `expected_sha256`
+drift detection (`sha256_drift`), extract referenced objects, and report
+Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
+(`id_usuario`, `Nombre_Usuario`, `Usuario`), `missing_where_clause`,
+`missing_row_cap_or_group_by`, and `select_star_warning`. Returns
+`read_only_safe`, `serverless_safe`, and `findings`.
+
 ## Environment variables
 
 | Variable | Purpose | Default |
@@ -138,10 +203,15 @@ windows are limited to 90 days with an exclusive end date.
   rejection, strict booleans, strict integers, and rejection of boolean values
   for integer parameters.
 - Serverless cost-guards: mandatory bounded predicates for order status
-  (`order_number`, `material_id`, or a window of at most 90 days), at most 36
-  material IDs, half-open windows capped at 90/366 days depending on the tool,
-  `max_rows` bounded to 1–100 with `TOP (max_rows + 1)` truncation, and
-  SQL-side grouping for OH08 and plan compliance in the live adapter.
+  (`order_number`, `material_id`, or a window of at most 90 days), MB51
+  (explicit 90-day summary / 31-day detail window plus a narrowing filter),
+  PT stock, RIM stock, and emitted labels; at most 36 material IDs; half-open
+  windows capped at 90/366 days depending on the tool; `max_rows` bounded to
+  1–100 with `TOP (max_rows + 1)` truncation; and SQL-side grouping for OH08
+  and plan compliance in the live adapter.
+- Fail-closed unit aggregation: PT and RIM responses suppress cross-UOM sums
+  (emitting `mixed_base_uom` and `totals_by_uom` or `unit_conflict`), and MB51
+  summary groups never sum across mixed base units.
 - User-identity columns (`id_usuario`, `Nombre_Usuario`, `Usuario`) are never
   selected or returned.
 - SQL error text, access tokens, connection strings, and internal hostnames

@@ -1,10 +1,12 @@
 """MCP stdio server exposing the read-only Synapse serverless catalog.
 
-Eight read-only tools with no arbitrary SQL execution: four catalog metadata
-tools plus bounded SAP material master, order status, lot trace, and product
-360 evidence tools. Run with ``--demo`` for the deterministic synthetic
-catalog. Live reads require the separate SYNAPSE_LIVE_SQL opt-in enforced by
-the adapter; view SQL reveal additionally requires SYNAPSE_REVEAL_SQL.
+Thirteen read-only tools with no arbitrary SQL execution: four catalog metadata
+tools, four S1 SAP material/order/lot/product evidence tools, four S2 MB51
+movement, PT stock, RIM stock, and emitted-label evidence tools, plus the
+local static SQL contract analyzer. Run with ``--demo`` for the deterministic
+synthetic catalog. Live reads require the separate SYNAPSE_LIVE_SQL opt-in
+enforced by the adapter; view SQL reveal additionally requires
+SYNAPSE_REVEAL_SQL.
 """
 
 from __future__ import annotations
@@ -41,6 +43,17 @@ from .contracts import (
     reveal_sql_allowed,
 )
 from .demo import DemoCatalog
+from .inventory_labels import (
+    analyze_sql_contract,
+    format_labels_response,
+    format_mb51_response,
+    format_pt_stock_response,
+    format_rim_stock_response,
+    validate_labels_request,
+    validate_mb51_request,
+    validate_pt_stock_request,
+    validate_rim_stock_request,
+)
 from .master_trace import (
     DEFAULT_MATERIAL_WINDOW_DAYS,
     PRODUCT_360_MAX_DAYS,
@@ -71,10 +84,20 @@ INSTRUCTIONS = (
     "plan compliance (requires order_number, material_id, or an explicit "
     "window of at most 90 days), synapse_lot_trace for bounded PT/accounting/"
     "harvest F5 lot evidence, and synapse_product_360 for one material "
-    "cross-source dossier. There is no arbitrary SQL execution and no "
-    "unbounded query. Outside --demo, live reads require SYNAPSE_LIVE_SQL=1; "
-    "an unavailable source returns source_unavailable with demo=false and "
-    "never falls back to the synthetic demo catalog."
+    "cross-source dossier. Use synapse_mb51_movements for bounded MB51 "
+    "movement summaries or details (explicit window of at most 90 days for "
+    "summary or 31 days for detail plus at least one narrowing filter), "
+    "synapse_pt_stock for bounded PT stock snapshots (requires material_id, "
+    "lot, plant, or storage_location), synapse_rim_stock for RIM stock with "
+    "fail-closed mixed-UOM aggregation (requires material_ids or plant), and "
+    "synapse_labels_lookup for emitted-label evidence (requires label_number, "
+    "lot, sap_lot, material_id, or work_order). Use synapse_contract_analyze "
+    "for local static SQL contract analysis (read-only check, serverless "
+    "hygiene findings, and optional SHA-256 drift) with no database access. "
+    "There is no arbitrary SQL execution, no unbounded query, and no "
+    "user-identity or PII selection. Outside --demo, live reads require "
+    "SYNAPSE_LIVE_SQL=1; an unavailable source returns source_unavailable "
+    "with demo=false and never falls back to the synthetic demo catalog."
 )
 
 SOURCE_UNAVAILABLE_DETAIL = (
@@ -90,6 +113,18 @@ _ToolInt = Annotated[Any, WithJsonSchema({"type": "integer"})]
 _ToolString = Annotated[Any, WithJsonSchema({"type": "string"})]
 _OptionalString = Annotated[Any, WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}]})]
 _ToolBool = Annotated[Any, WithJsonSchema({"type": "boolean"})]
+_OptionalIds = Annotated[
+    Any,
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+                {"type": "null"},
+            ]
+        }
+    ),
+]
 _ToolIds = Annotated[
     Any,
     WithJsonSchema(
@@ -174,6 +209,21 @@ class _UnavailableCatalog:
         raise SourceUnavailable()
 
     def fetch_harvest_f5(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_mb51_summary(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_mb51_detail(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_pt_stock(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_rim_stock(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_emitted_labels(self, **kwargs):
         raise SourceUnavailable()
 
 
@@ -608,6 +658,220 @@ def build_server(
             plan_records=plan_records,
             demo=bool(source.is_demo),
         )
+
+    @server.tool(
+        description=(
+            "Summarize or detail bounded MB51 movements with an explicit "
+            "window (at most 90 days for summary, 31 days for detail) and at "
+            "least one narrowing filter; never returns id_usuario."
+        )
+    )
+    def synapse_mb51_movements(
+        window_start: _OptionalString,
+        window_end: _OptionalString,
+        view_scope: _ToolString = "all",
+        mode: _ToolString = "summary",
+        material_id: _OptionalString = None,
+        lot: _OptionalString = None,
+        plant: _OptionalString = None,
+        storage_location: _OptionalString = None,
+        movement_type: _OptionalString = None,
+        order_number: _OptionalString = None,
+        reservation_id: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_mb51_request(
+                view_scope,
+                mode,
+                window_start,
+                window_end,
+                material_id,
+                lot,
+                plant,
+                storage_location,
+                movement_type,
+                order_number,
+                reservation_id,
+                max_rows,
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            if filters["mode"] == "summary":
+                records, truncated = source.fetch_mb51_summary(
+                    view_scope=filters["view_scope"],
+                    window_start=filters["window_start"],
+                    window_end=filters["window_end"],
+                    material_id=filters["material_id"],
+                    lot=filters["lot"],
+                    plant=filters["plant"],
+                    storage_location=filters["storage_location"],
+                    movement_type=filters["movement_type"],
+                    order_number=filters["order_number"],
+                    reservation_id=filters["reservation_id"],
+                    max_rows=filters["max_rows"],
+                )
+                summary_records, detail_records = records, ()
+            else:
+                records, truncated = source.fetch_mb51_detail(
+                    view_scope=filters["view_scope"],
+                    window_start=filters["window_start"],
+                    window_end=filters["window_end"],
+                    material_id=filters["material_id"],
+                    lot=filters["lot"],
+                    plant=filters["plant"],
+                    storage_location=filters["storage_location"],
+                    movement_type=filters["movement_type"],
+                    order_number=filters["order_number"],
+                    reservation_id=filters["reservation_id"],
+                    max_rows=filters["max_rows"],
+                )
+                summary_records, detail_records = (), records
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_mb51_response(
+            mode=filters["mode"],
+            view_scope=filters["view_scope"],
+            window_start=filters["window_start"],
+            window_end=filters["window_end"],
+            filters=filters,
+            summary_records=summary_records,
+            detail_records=detail_records,
+            truncated=truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Read bounded PT stock snapshot rows; requires at least one of "
+            "material_id, lot, plant, or storage_location and reports "
+            "fail-closed mixed-UOM totals."
+        )
+    )
+    def synapse_pt_stock(
+        material_id: _OptionalString = None,
+        lot: _OptionalString = None,
+        plant: _OptionalString = None,
+        storage_location: _OptionalString = None,
+        snapshot_date: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_pt_stock_request(
+                material_id,
+                lot,
+                plant,
+                storage_location,
+                snapshot_date,
+                max_rows,
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            records, truncated = source.fetch_pt_stock(**filters)
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_pt_stock_response(
+            filters=filters,
+            records=records,
+            truncated=truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Read bounded RIM stock rows; requires material_ids or plant, "
+            "validates YYYYMM calmonth, and fails closed on mixed UOM."
+        )
+    )
+    def synapse_rim_stock(
+        material_ids: _OptionalIds = None,
+        plant: _OptionalString = None,
+        storage_location: _OptionalString = None,
+        calmonth: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_rim_stock_request(
+                material_ids, plant, storage_location, calmonth, max_rows
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            records, truncated = source.fetch_rim_stock(**filters)
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_rim_stock_response(
+            filters=filters,
+            records=records,
+            truncated=truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Look up bounded emitted-label evidence; requires at least one of "
+            "label_number, lot, sap_lot, material_id, or work_order."
+        )
+    )
+    def synapse_labels_lookup(
+        label_number: _OptionalString = None,
+        lot: _OptionalString = None,
+        sap_lot: _OptionalString = None,
+        material_id: _OptionalString = None,
+        work_order: _OptionalString = None,
+        plant: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_labels_request(
+                label_number,
+                lot,
+                sap_lot,
+                material_id,
+                work_order,
+                plant,
+                max_rows,
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            records, truncated = source.fetch_emitted_labels(**filters)
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_labels_response(
+            filters=filters,
+            records=records,
+            truncated=truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Statically analyze caller-supplied SQL text locally: read-only "
+            "check, Serverless hygiene findings, referenced objects, and "
+            "optional SHA-256 drift. Never executes SQL or touches the source."
+        )
+    )
+    def synapse_contract_analyze(
+        sql_text: _ToolString,
+        expected_sha256: _OptionalString = None,
+    ) -> dict:
+        try:
+            return analyze_sql_contract(
+                sql_text, expected_sha256=expected_sha256
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
 
     return server
 

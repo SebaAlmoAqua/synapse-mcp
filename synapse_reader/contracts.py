@@ -22,6 +22,28 @@ SYNAPSE_ODBC_DRIVER_ENV = "SYNAPSE_ODBC_DRIVER"
 ALLOWED_SCHEMAS = ("BW", "IND", "IND_GOLD")
 ALLOWED_TABLE_TYPES = ("ALL", "BASE TABLE", "VIEW")
 
+MB51_VIEW_SCOPES = {
+    "all": "[IND].[vMB51]",
+    "consumptions": "[IND].[vMB51Consumos]",
+    "receipts": "[IND].[vMB51Ingresos]",
+    "transfers": "[IND].[vMB51Traspasos]",
+}
+MB51_MODES = ("summary", "detail")
+MB51_SUMMARY_MAX_DAYS = 90
+MB51_DETAIL_MAX_DAYS = 31
+KEY_LABEL_MARKETS = (
+    "Chile",
+    "EE.UU.",
+    "Japón",
+    "China",
+    "Brasil",
+    "Federación Rusa",
+    "Canadá",
+    "Mexico",
+    "Reino Unido",
+    "Corea del Sur",
+)
+
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
@@ -249,6 +271,123 @@ class HarvestF5Record:
     yield_pct: float | None = None
 
 
+@dataclass(frozen=True)
+class Mb51MovementRecord:
+    document_id: str | None = None
+    item_position: str | None = None
+    fiscal_year: str | None = None
+    movement_type: str | None = None
+    material_id: str | None = None
+    material_description: str | None = None
+    plant: str | None = None
+    storage_location: str | None = None
+    lot: str | None = None
+    delivery_id: str | None = None
+    purchase_order: str | None = None
+    production_order: str | None = None
+    reservation_id: str | None = None
+    reservation_item: str | None = None
+    posting_date: str | None = None
+    document_date: str | None = None
+    entry_time: str | None = None
+    base_quantity: float | None = None
+    base_uom: str | None = None
+    entry_quantity: float | None = None
+    entry_uom: str | None = None
+    local_amount: float | None = None
+    currency: str | None = None
+    document_reference: str | None = None
+
+
+@dataclass(frozen=True)
+class Mb51SummaryRecord:
+    material_id: str | None = None
+    material_description: str | None = None
+    plant: str | None = None
+    storage_location: str | None = None
+    movement_type: str | None = None
+    base_uom: str | None = None
+    movement_count: int = 0
+    total_base_quantity: float | None = None
+    total_local_amount: float | None = None
+    posting_date_min: str | None = None
+    posting_date_max: str | None = None
+
+
+@dataclass(frozen=True)
+class PtStockRecord:
+    snapshot_date: str | None = None
+    plant: str | None = None
+    plant_text: str | None = None
+    storage_location: str | None = None
+    storage_location_text: str | None = None
+    material_id: str | None = None
+    material_text: str | None = None
+    lot: str | None = None
+    lot_status: str | None = None
+    lot_status_text: str | None = None
+    manufacture_date: str | None = None
+    expiration_date: str | None = None
+    remaining_shelf_life: str | None = None
+    shelf_life_class: str | None = None
+    quality: str | None = None
+    calibre_quality: str | None = None
+    cut: str | None = None
+    market: str | None = None
+    species: str | None = None
+    base_uom: str | None = None
+    total_stock: float | None = None
+    free_stock: float | None = None
+    inspection_stock: float | None = None
+    transit_stock: float | None = None
+    blocked_stock: float | None = None
+    total_cases: float | None = None
+    inspection_cases: float | None = None
+    transit_cases: float | None = None
+    blocked_cases: float | None = None
+
+
+@dataclass(frozen=True)
+class RimStockRecord:
+    plant: str | None = None
+    calmonth: str | None = None
+    storage_location: str | None = None
+    material_id: str | None = None
+    description: str | None = None
+    base_uom: str | None = None
+    free_stock: float | None = None
+    transit_stock: float | None = None
+
+
+@dataclass(frozen=True)
+class EmittedLabelRecord:
+    label_number: str | None = None
+    plant: str | None = None
+    status: str | None = None
+    material_id: str | None = None
+    material_text: str | None = None
+    manufacture_date: str | None = None
+    expiration_date: str | None = None
+    net_weight_kg: float | None = None
+    traceable_lot: str | None = None
+    sap_lot: str | None = None
+    elaboration_plant: str | None = None
+    farm_center: str | None = None
+    cages: str | None = None
+    cert_global_gap: str | None = None
+    cert_asc: str | None = None
+    cert_bap: str | None = None
+    restrictions: tuple[str, ...] = ()
+    transport_number: str | None = None
+    work_order: str | None = None
+    shipping_status: str | None = None
+    outer_packaging_code: str | None = None
+    units_per_pack: str | None = None
+    sales_order: str | None = None
+    po_reference: str | None = None
+    eligible_markets: tuple[str, ...] = ()
+
+
 @runtime_checkable
 class CatalogSource(Protocol):
     """Read-only catalog port implemented by DemoCatalog and SynapseCatalog."""
@@ -335,3 +474,68 @@ class CatalogSource(Protocol):
     def fetch_harvest_f5(
         self, *, lot: str, max_rows: int = 50
     ) -> tuple[tuple[HarvestF5Record, ...], bool]: ...
+
+    def fetch_mb51_summary(
+        self,
+        *,
+        view_scope: str,
+        window_start: str,
+        window_end: str,
+        material_id: str | None = None,
+        lot: str | None = None,
+        plant: str | None = None,
+        storage_location: str | None = None,
+        movement_type: str | None = None,
+        order_number: str | None = None,
+        reservation_id: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[Mb51SummaryRecord, ...], bool]: ...
+
+    def fetch_mb51_detail(
+        self,
+        *,
+        view_scope: str,
+        window_start: str,
+        window_end: str,
+        material_id: str | None = None,
+        lot: str | None = None,
+        plant: str | None = None,
+        storage_location: str | None = None,
+        movement_type: str | None = None,
+        order_number: str | None = None,
+        reservation_id: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[Mb51MovementRecord, ...], bool]: ...
+
+    def fetch_pt_stock(
+        self,
+        *,
+        material_id: str | None = None,
+        lot: str | None = None,
+        plant: str | None = None,
+        storage_location: str | None = None,
+        snapshot_date: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[PtStockRecord, ...], bool]: ...
+
+    def fetch_rim_stock(
+        self,
+        *,
+        material_ids: tuple[str, ...] = (),
+        plant: str | None = None,
+        storage_location: str | None = None,
+        calmonth: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[RimStockRecord, ...], bool]: ...
+
+    def fetch_emitted_labels(
+        self,
+        *,
+        label_number: str | None = None,
+        lot: str | None = None,
+        sap_lot: str | None = None,
+        material_id: str | None = None,
+        work_order: str | None = None,
+        plant: str | None = None,
+        max_rows: int = 50,
+    ) -> tuple[tuple[EmittedLabelRecord, ...], bool]: ...

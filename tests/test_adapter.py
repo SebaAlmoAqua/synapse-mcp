@@ -440,3 +440,156 @@ def test_trace_consistent_bound_identifiers():
     assert conn.calls[-1][1] == (51, "L9020260225")
     with pytest.raises(SynapseQueryError):
         catalog.fetch_material_master(material_ids=("0000",))
+
+
+MB51 = dict(view_scope="all", **WINDOW)
+
+
+@pytest.mark.parametrize("method,kwargs", [
+    ("fetch_mb51_summary", MB51),
+    ("fetch_mb51_detail", MB51),
+    ("fetch_pt_stock", dict(snapshot_date="2026-01-01")),
+    ("fetch_rim_stock", dict(storage_location="A1")),
+    ("fetch_emitted_labels", dict(plant="CL01")),
+])
+def test_inventory_gate_and_required_filters(method, kwargs):
+    disabled, driver = source(env={})
+    with pytest.raises(SourceUnavailable):
+        getattr(disabled, method)(**kwargs)
+    assert not driver.calls
+    enabled, driver = source()
+    with pytest.raises(SynapseQueryError):
+        getattr(enabled, method)(**kwargs)
+    assert not driver.calls
+
+
+@pytest.mark.parametrize("method,kwargs", [
+    ("fetch_mb51_summary", dict(MB51, window_end="2026-04-02", lot="L1")),
+    ("fetch_mb51_detail", dict(MB51, window_end="2026-02-02", plant="CL01")),
+    ("fetch_mb51_summary", dict(MB51, window_start=None, window_end=None, lot="L1")),
+    ("fetch_mb51_detail", dict(MB51, view_scope="all;--", lot="L1")),
+    ("fetch_pt_stock", dict(plant="CL01", snapshot_date="2026-02-30")),
+    ("fetch_rim_stock", dict(plant="CL01", calmonth="202613")),
+    ("fetch_rim_stock", dict(material_ids=("42",) * 37)),
+    ("fetch_emitted_labels", dict(label_number="x';--")),
+    ("fetch_emitted_labels", dict(lot="L1", max_rows=0)),
+])
+def test_inventory_invalid_before_io(method, kwargs):
+    catalog, driver = source()
+    with pytest.raises(SynapseQueryError):
+        getattr(catalog, method)(**kwargs)
+    assert not driver.calls
+
+
+@pytest.mark.parametrize("scope,view", [
+    ("all", "vMB51"), ("consumptions", "vMB51Consumos"),
+    ("receipts", "vMB51Ingresos"), ("transfers", "vMB51Traspasos"),
+])
+@pytest.mark.parametrize("method", ["fetch_mb51_summary", "fetch_mb51_detail"])
+def test_mb51_scope_and_exact_filters(scope, view, method):
+    conn = Connection([])
+    catalog, _ = source(conn)
+    getattr(catalog, method)(view_scope=scope, **WINDOW, lot="L1", plant="cl01",
+                             storage_location="A1", movement_type="101",
+                             order_number="123", reservation_id="456")
+    sql, bound = conn.calls[-1]
+    assert f"FROM [IND].[{view}]" in sql
+    assert "USUARIO" not in sql.upper() and "ESCAPE" not in sql.upper()
+    assert "[fecha_contabilizacion] < CAST(? AS date)" in sql
+    assert bound == (51, *WINDOW.values(), "L1", "CL01", "A1", "101", "123", "456")
+    assert ("GROUP BY" in sql) == (method == "fetch_mb51_summary")
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("method,kwargs,view,params,row,metric", [
+    ("fetch_mb51_summary", MB51, "[IND].[vMB51]", (*WINDOW.values(), "42", PADDED),
+     ("42", None, None, None, "101", "KG", 2, Decimal("1.25"), 0, date(2026, 1, 1), None),
+     "total_base_quantity"),
+    ("fetch_mb51_detail", MB51, "[IND].[vMB51]", (*WINDOW.values(), "42", PADDED),
+     (None,) * 17 + (Decimal("1.25"), "KG", 0, "KG", float("inf"), None, None),
+     "base_quantity"),
+    ("fetch_pt_stock", {}, "[BW].[vStock_PT_Acuicola_OH20]", ("42", PADDED),
+     (datetime(2026, 1, 1),) + (None,) * 19 + (Decimal("1.25"),) + (None,) * 8,
+     "total_stock"),
+    ("fetch_rim_stock", dict(material_ids=("00042", "7")), "[BW].[vInformeStockRIM_OH13]",
+     (42, 7), ("CL01", "202601", "A1", PADDED, None, "KG", Decimal("1.25"), float("nan")),
+     "free_stock"),
+    ("fetch_emitted_labels", {}, "[IND].[vZPR_CONSULTA_ETIQ_N]", ("42", PADDED),
+     (None,) * 7 + ("1,25",) + (None,) * 8 + (" A ", "", None, "B", " ") +
+     (None,) * 7 + ("X", "0", "No", "n", "false", "Restringido", "NO HABILITADO", "-", "1", None),
+     "net_weight_kg"),
+])
+def test_inventory_pages(count, method, kwargs, view, params, row, metric):
+    conn = Connection([row] * count)
+    catalog, _ = source(conn)
+    if method != "fetch_rim_stock":
+        kwargs = dict(kwargs, material_id="00042")
+    records, truncated = getattr(catalog, method)(max_rows=1, **kwargs)
+    assert len(records) == 1 and truncated is (count == 2)
+    record = records[0]
+    assert getattr(record, metric) == 1.25
+    sql, bound = conn.calls[-1]
+    assert view in sql and "TOP (?)" in sql and conn.fetch_size == 2
+    assert bound == (2, *params)
+    assert "USUARIO" not in sql.upper() and "ESCAPE" not in sql.upper()
+    if metric == "net_weight_kg":
+        assert record.restrictions == ("A", "B")
+        assert record.eligible_markets == ("Chile", "Reino Unido")
+        assert "TRY_CONVERT(float, REPLACE(" in sql
+    elif metric == "total_stock":
+        assert "MAX(x.[Fecha_Snapshot])" in sql
+        assert record.snapshot_date == "2026-01-01T00:00:00"
+    elif metric == "free_stock":
+        assert "GROUP BY [PLANT]" in sql and "s.[CALMONTH] = lm.max_calmonth" in sql
+        assert record.transit_stock is None
+    elif metric == "base_quantity":
+        assert record.entry_quantity == 0.0 and record.local_amount is None
+    else:
+        assert record.posting_date_min == "2026-01-01" and record.movement_count == 2
+
+
+def test_explicit_stock_periods():
+    pt, rim = Connection([]), Connection([])
+    catalog, _ = source(pt, rim)
+    catalog.fetch_pt_stock(lot="L1", snapshot_date="2026-01-01")
+    catalog.fetch_rim_stock(plant="cl01", calmonth="202601")
+    for conn, period in ((pt, "2026-01-01"), (rim, "202601")):
+        sql, bound = conn.calls[-1]
+        assert "MAX(" not in sql and period in bound
+
+
+def test_market_flags_require_affirmative_evidence():
+    flags = (" Sí ", "PENDIENTE", "EN REVISION", "0", "NO", "", None, "?", "APTA", "2")
+    catalog, _ = source(Connection([(None,) * 28 + flags]))
+    rows, _ = catalog.fetch_emitted_labels(lot="L1")
+    assert rows[0].eligible_markets == ("Chile", "Reino Unido")
+
+
+@pytest.mark.parametrize("method,kwargs", [("fetch_mb51_detail", MB51), ("fetch_pt_stock", {}),
+                                            ("fetch_rim_stock", {"plant": "A060"})])
+def test_inventory_storage_codes(method, kwargs):
+    conn = Connection([])
+    catalog, _ = source(conn)
+    getattr(catalog, method)(storage_location="a-01", **kwargs)
+    assert "A-01" in conn.calls[-1][1]
+
+
+def test_movement_code_limit():
+    catalog, driver = source()
+    with pytest.raises(SynapseQueryError) as exc:
+        catalog.fetch_mb51_detail(**MB51, movement_type="123456789")
+    assert exc.value.code == "invalid_movement_type"
+    assert not driver.calls
+
+
+@pytest.mark.parametrize("method,kwargs,ordering", [
+    ("fetch_mb51_summary", MB51, "MAX([fecha_contabilizacion]) DESC, [id_material] ASC, "
+     "[id_centro] ASC, [id_almacen] ASC, [id_clase_movimiento] ASC, [unidad_medida_base] ASC"),
+    ("fetch_pt_stock", {}, "[Total_Stock] DESC, [Material] ASC, [Número_de_lote] ASC, "
+     "[Centro] ASC, [Almacén] ASC, [Estado_del_Lote] ASC, [Fecha_Caducidad] ASC"),
+])
+def test_inventory_page_order(method, kwargs, ordering):
+    conn = Connection([])
+    catalog, _ = source(conn)
+    getattr(catalog, method)(lot="L1", **kwargs)
+    assert " ".join(conn.calls[-1][0].split()).endswith("ORDER BY " + ordering)

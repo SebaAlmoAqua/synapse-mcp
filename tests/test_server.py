@@ -36,6 +36,11 @@ EXPECTED_TOOLS = {
     "synapse_order_status",
     "synapse_lot_trace",
     "synapse_product_360",
+    "synapse_mb51_movements",
+    "synapse_pt_stock",
+    "synapse_rim_stock",
+    "synapse_labels_lookup",
+    "synapse_contract_analyze",
 }
 
 
@@ -177,8 +182,23 @@ class _RaisingSource:
     def fetch_harvest_f5(self, **kwargs):
         raise self.exc
 
+    def fetch_mb51_summary(self, **kwargs):
+        raise self.exc
 
-def test_lists_exactly_the_eight_read_only_catalog_tools():
+    def fetch_mb51_detail(self, **kwargs):
+        raise self.exc
+
+    def fetch_pt_stock(self, **kwargs):
+        raise self.exc
+
+    def fetch_rim_stock(self, **kwargs):
+        raise self.exc
+
+    def fetch_emitted_labels(self, **kwargs):
+        raise self.exc
+
+
+def test_lists_exactly_the_thirteen_read_only_catalog_tools():
     server = build_server(DemoCatalog())
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
@@ -1033,3 +1053,506 @@ def test_product_partial_despite_all_sources_present():
         assert result[key]["truncated"] and key + "_truncated" in result["findings"]
     order = call(server, "synapse_order_status", {"material_id": "42"})
     assert order["plan_truncated"] and order["compliance_pct"] is None
+
+class _S2AvailableSource:
+    is_demo = False
+    server_name = "live-synapse"
+    database_name = "ondemand"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def live_available(self) -> bool:
+        return True
+
+    def fetch_mb51_summary(self, **kwargs):
+        from synapse_reader.contracts import Mb51SummaryRecord
+
+        self.calls.append(("fetch_mb51_summary", kwargs))
+        return (
+            (
+                Mb51SummaryRecord(
+                    material_id="10012345",
+                    movement_type="101",
+                    base_uom="KG",
+                    movement_count=1,
+                    total_base_quantity=10.0,
+                ),
+            ),
+            False,
+        )
+
+    def fetch_mb51_detail(self, **kwargs):
+        from synapse_reader.contracts import Mb51MovementRecord
+
+        self.calls.append(("fetch_mb51_detail", kwargs))
+        return (
+            (
+                Mb51MovementRecord(
+                    document_id="50000001",
+                    movement_type="261",
+                    material_id="10012345",
+                    base_quantity=-5.0,
+                    base_uom="KG",
+                ),
+            ),
+            False,
+        )
+
+    def fetch_pt_stock(self, **kwargs):
+        from synapse_reader.contracts import PtStockRecord
+
+        self.calls.append(("fetch_pt_stock", kwargs))
+        return (
+            (
+                PtStockRecord(
+                    material_id="10012345",
+                    base_uom="KG",
+                    total_stock=10.0,
+                    free_stock=10.0,
+                ),
+            ),
+            False,
+        )
+
+    def fetch_rim_stock(self, **kwargs):
+        from synapse_reader.contracts import RimStockRecord
+
+        self.calls.append(("fetch_rim_stock", kwargs))
+        return (
+            (
+                RimStockRecord(
+                    plant="A060",
+                    calmonth="202601",
+                    material_id="10012345",
+                    base_uom="KG",
+                    free_stock=10.0,
+                    transit_stock=1.0,
+                ),
+            ),
+            False,
+        )
+
+    def fetch_emitted_labels(self, **kwargs):
+        from synapse_reader.contracts import EmittedLabelRecord
+
+        self.calls.append(("fetch_emitted_labels", kwargs))
+        return (
+            (
+                EmittedLabelRecord(
+                    label_number="LBL-1",
+                    plant="A060",
+                    status="EMITTED",
+                    material_id="10012345",
+                    net_weight_kg=10.0,
+                ),
+            ),
+            False,
+        )
+
+
+def test_s2_tool_list_contains_thirteen_tools():
+    tools = asyncio.run(build_server(DemoCatalog()).list_tools())
+    assert {tool.name for tool in tools} == EXPECTED_TOOLS
+    assert len(tools) == 13
+
+
+def test_mb51_tool_demo_summary_detail_hides_id_usuario_and_enforces_cost_guards():
+    server = build_server(DemoCatalog())
+    summary = call(server, "synapse_mb51_movements", {
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
+        "plant": "a060", "mode": "summary",
+    })
+    assert summary["status"] == "ok"
+    assert summary["demo"] is True
+    assert summary["mode"] == "summary"
+    assert summary["filters"]["plant"] == "A060"
+    assert summary["summary_by_movement_type"]
+    assert "results_truncated" not in summary["findings"]
+    assert "id_usuario" not in json.dumps(summary)
+
+    detail = call(server, "synapse_mb51_movements", {
+        "window_start": "2026-01-15", "window_end": "2026-02-15",
+        "material_id": "00010012345", "mode": "detail", "view_scope": "consumptions",
+        "storage_location": "bod-01", "movement_type": "261",
+        "order_number": "40001234", "reservation_id": "RES-1001", "max_rows": 1,
+    })
+    assert detail["status"] == "ok"
+    assert detail["mode"] == "detail"
+    assert detail["view_scope"] == "consumptions"
+    assert detail["filters"]["material_id"] == "10012345"
+    assert detail["filters"]["storage_location"] == "BOD-01"
+    assert detail["filters"]["movement_type"] == "261"
+    assert detail["truncated"] is True
+    assert "results_truncated" in detail["findings"]
+    assert "id_usuario" not in json.dumps(detail)
+
+    empty = call(server, "synapse_mb51_movements", {
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
+        "material_id": "10000000",
+    })
+    assert empty["status"] == "no_matching_evidence"
+
+
+@pytest.mark.parametrize(
+    "arguments,expected_code",
+    [
+        ({"window_start": None, "window_end": None}, "invalid_window"),
+        ({"window_start": "2026-01-01", "window_end": None}, "invalid_window"),
+        ({"window_start": "2026-01-01", "window_end": "2026-02-01"}, "unbounded_query"),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-02",
+             "material_id": "10012345", "mode": "detail"},
+            "invalid_window",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-04-02",
+             "material_id": "10012345", "mode": "summary"},
+            "invalid_window",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-01",
+             "material_id": "10012345", "mode": "brief"},
+            "invalid_mode",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-01",
+             "material_id": "10012345", "view_scope": "other"},
+            "invalid_view_scope",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-01",
+             "material_id": "10012345", "storage_location": "BOD--1"},
+            "invalid_storage_location",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-01",
+             "material_id": "10012345", "movement_type": "10-1"},
+            "invalid_movement_type",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-01",
+             "material_id": "10012345", "reservation_id": "RES--1"},
+            "invalid_reservation_id",
+        ),
+        (
+            {"window_start": "2026-01-01", "window_end": "2026-02-01",
+             "material_id": "10012345", "max_rows": True},
+            "invalid_limit",
+        ),
+    ],
+)
+def test_mb51_rejects_invalid_inputs_before_source(arguments, expected_code):
+    payload = call(build_server(_TraceForbiddenSource()), "synapse_mb51_movements", arguments)
+    assert payload == {"error": expected_code, "detail": payload["detail"]}
+
+
+def test_pt_stock_tool_demo_validation_and_unavailable_gate():
+    server = build_server(DemoCatalog())
+    payload = call(server, "synapse_pt_stock", {
+        "material_id": "00010012345", "lot": "LOT-2026-001", "plant": "a060",
+        "storage_location": "bod-01", "snapshot_date": "2026-01-15",
+    })
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["filters"]["material_id"] == "10012345"
+    assert payload["mixed_uom"] is False
+    assert payload["total_stock"] == 1200.0
+    assert payload["blocked_stock"] == 20.0
+    assert "blocked_stock_present" in payload["findings"]
+    assert "inspection_stock_present" in payload["findings"]
+
+    by_plant = call(server, "synapse_pt_stock", {"plant": "a060"})
+    assert by_plant["status"] == "ok"
+
+    cases = [
+        ({}, "unbounded_query"),
+        ({"snapshot_date": "2026-01-15"}, "unbounded_query"),
+        ({"material_id": "10012345", "snapshot_date": "2026-02-30"}, "invalid_date"),
+        ({"material_id": "10012345", "snapshot_date": "2026-1-1"}, "invalid_date"),
+        ({"material_id": "10012345", "max_rows": "5"}, "invalid_limit"),
+        ({"material_id": "10012345", "storage_location": "BOD 1"}, "invalid_storage_location"),
+    ]
+    forbidden = build_server(_TraceForbiddenSource())
+    for arguments, expected_code in cases:
+        result = call(forbidden, "synapse_pt_stock", arguments)
+        assert result == {"error": expected_code, "detail": result["detail"]}
+
+    unavailable = call(
+        build_server(_UnavailableSource(), environ={}), "synapse_pt_stock",
+        {"material_id": "10012345"},
+    )
+    assert unavailable["status"] == "source_unavailable"
+    assert unavailable["error"] == "source_unavailable"
+    assert unavailable["demo"] is False
+
+
+def test_rim_stock_tool_demo_validation_and_unavailable_gate():
+    server = build_server(DemoCatalog())
+    payload = call(server, "synapse_rim_stock", {
+        "material_ids": ["00010012345"], "plant": "a060",
+        "storage_location": "bod-01", "calmonth": "202601",
+    })
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["filters"]["material_ids"] == ["10012345"]
+    assert payload["materials"]
+    assert all(item["unit_conflict"] is False for item in payload["materials"])
+
+    by_plant = call(server, "synapse_rim_stock", {"plant": "A060"})
+    assert by_plant["status"] == "ok"
+    assert [r["calmonth"] for r in by_plant["materials"]] == ["202602"]
+
+    cases = [
+        ({}, "unbounded_query"),
+        ({"calmonth": "202601"}, "unbounded_query"),
+        ({"plant": "A060", "calmonth": "202613"}, "invalid_calmonth"),
+        ({"plant": "A060", "calmonth": "2026-01"}, "invalid_calmonth"),
+        ({"plant": "A060", "material_ids": []}, "invalid_material_id"),
+        ({"plant": "A060", "material_ids": ["1001"] * 37}, "invalid_material_id"),
+        ({"plant": "A060", "max_rows": 0}, "invalid_limit"),
+    ]
+    forbidden = build_server(_TraceForbiddenSource())
+    for arguments, expected_code in cases:
+        result = call(forbidden, "synapse_rim_stock", arguments)
+        assert result == {"error": expected_code, "detail": result["detail"]}
+
+    unavailable = call(
+        build_server(_UnavailableSource(), environ={}), "synapse_rim_stock",
+        {"plant": "A060"},
+    )
+    assert unavailable["status"] == "source_unavailable"
+    assert unavailable["error"] == "source_unavailable"
+    assert unavailable["demo"] is False
+
+
+def test_labels_lookup_tool_demo_validation_and_unavailable_gate():
+    server = build_server(DemoCatalog())
+    payload = call(server, "synapse_labels_lookup", {
+        "label_number": "LBL-2026-0001", "plant": "A060",
+    })
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["total_labels"] == 1
+    assert payload["total_net_weight_kg"] == 10.0
+    assert payload["certifications_present"] == {"global_gap": 1, "asc": 1, "bap": 1}
+    assert payload["restrictions_present"] == 1
+    assert "restrictions_present" in payload["findings"]
+
+    by_work = call(server, "synapse_labels_lookup", {
+        "work_order": "40005678", "lot": "LOT-2026-002",
+        "sap_lot": "LOT-2026-002", "material_id": "10099999", "max_rows": 5,
+    })
+    assert by_work["status"] == "ok"
+    assert by_work["total_net_weight_kg"] == 5.0
+
+    cases = [
+        ({}, "unbounded_query"),
+        ({"plant": "A060"}, "unbounded_query"),
+        ({"label_number": "LBL--1"}, "invalid_label_number"),
+        ({"label_number": "LBL..1"}, "invalid_label_number"),
+        ({"work_order": "WO;1"}, "invalid_order_number"),
+        ({"label_number": "LBL-1", "lot": "--"}, "invalid_lot"),
+        ({"label_number": "LBL-1", "material_id": "0000"}, "invalid_material_id"),
+        ({"label_number": "LBL-1", "plant": "A-060"}, "invalid_plant"),
+        ({"label_number": "LBL-1", "max_rows": 101}, "invalid_limit"),
+    ]
+    forbidden = build_server(_TraceForbiddenSource())
+    for arguments, expected_code in cases:
+        result = call(forbidden, "synapse_labels_lookup", arguments)
+        assert result == {"error": expected_code, "detail": result["detail"]}
+
+    unavailable = call(
+        build_server(_UnavailableSource(), environ={}), "synapse_labels_lookup",
+        {"label_number": "LBL-1"},
+    )
+    assert unavailable["status"] == "source_unavailable"
+    assert unavailable["error"] == "source_unavailable"
+    assert unavailable["demo"] is False
+
+
+def test_contract_analyze_tool_works_locally_without_live_sql_gate():
+    server = build_server(_UnavailableSource(), environ={})
+    good = (
+        "SELECT TOP (5) material_id FROM IND.vMB51 "
+        "WHERE material_id = '10012345'"
+    )
+    payload = call(server, "synapse_contract_analyze", {"sql_text": good})
+    assert payload["status"] == "ok"
+    assert payload["read_only_safe"] is True
+    assert payload["serverless_safe"] is True
+    assert payload["referenced_objects"] == ["IND.vMB51"]
+    assert payload["sha256_matches"] is None
+    assert payload["findings"] == []
+
+    dml = call(server, "synapse_contract_analyze", {
+        "sql_text": "DELETE FROM IND.vMB51 WHERE material_id = '1'",
+    })
+    assert dml["status"] == "ok"
+    assert dml["read_only_safe"] is False
+    assert "forbidden_write_or_exec_statement" in dml["findings"]
+
+    literal = call(server, "synapse_contract_analyze", {
+        "sql_text": (
+            "SELECT TOP (5) material_id FROM IND.vMB51 "
+            "WHERE note = 'DELETE FROM IND.vMB51; DROP TABLE x'"
+        ),
+    })
+    assert literal["read_only_safe"] is True
+    assert literal["findings"] == []
+
+    import hashlib
+
+    drift = call(server, "synapse_contract_analyze", {
+        "sql_text": good,
+        "expected_sha256": "0" * 64,
+    })
+    assert drift["sha256_matches"] is False
+    assert "sha256_drift" in drift["findings"]
+    matched = call(server, "synapse_contract_analyze", {
+        "sql_text": good,
+        "expected_sha256": hashlib.sha256(good.encode("utf-8")).hexdigest(),
+    })
+    assert matched["sha256_matches"] is True
+    assert matched["sql_sha256"] == hashlib.sha256(good.encode("utf-8")).hexdigest()
+
+    bad = call(server, "synapse_contract_analyze", {"sql_text": ""})
+    assert bad["error"] == "invalid_sql_text"
+    bad_hash = call(server, "synapse_contract_analyze", {
+        "sql_text": good, "expected_sha256": "not-a-hash",
+    })
+    assert bad_hash["error"] == "invalid_expected_sha256"
+
+
+def test_s2_tools_live_available_source_receives_canonical_arguments():
+    source = _S2AvailableSource()
+    server = build_server(source, environ={SYNAPSE_LIVE_SQL_ENV: "1"})
+
+    mb51 = call(server, "synapse_mb51_movements", {
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
+        "material_id": "00010012345", "plant": "a060", "storage_location": "bod-01",
+        "movement_type": "m2a", "reservation_id": "RES-1", "order_number": "40001234",
+        "mode": "summary", "view_scope": "all", "max_rows": 10,
+    })
+    assert mb51["demo"] is False
+    assert (
+        "fetch_mb51_summary",
+        {
+            "view_scope": "all",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "material_id": "10012345",
+            "lot": None,
+            "plant": "A060",
+            "storage_location": "BOD-01",
+            "movement_type": "M2A",
+            "order_number": "40001234",
+            "reservation_id": "RES-1",
+            "max_rows": 10,
+        },
+    ) in source.calls
+
+    detail = call(server, "synapse_mb51_movements", {
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
+        "material_id": "10012345", "mode": "detail",
+    })
+    assert detail["demo"] is False
+    assert any(
+        name == "fetch_mb51_detail" and kwargs["material_id"] == "10012345"
+        for name, kwargs in source.calls
+    )
+
+    pt = call(server, "synapse_pt_stock", {
+        "material_id": "00010012345", "snapshot_date": "2026-01-15", "max_rows": 20,
+    })
+    assert pt["demo"] is False
+    assert (
+        "fetch_pt_stock",
+        {
+            "material_id": "10012345",
+            "lot": None,
+            "plant": None,
+            "storage_location": None,
+            "snapshot_date": "2026-01-15",
+            "max_rows": 20,
+        },
+    ) in source.calls
+
+    rim = call(server, "synapse_rim_stock", {
+        "material_ids": "00010012345", "calmonth": "202601", "max_rows": 15,
+    })
+    assert rim["demo"] is False
+    assert (
+        "fetch_rim_stock",
+        {
+            "material_ids": ("10012345",),
+            "plant": None,
+            "storage_location": None,
+            "calmonth": "202601",
+            "max_rows": 15,
+        },
+    ) in source.calls
+
+    labels = call(server, "synapse_labels_lookup", {
+        "label_number": "LBL-1", "material_id": "00010012345",
+        "work_order": "WO-1", "plant": "a060", "max_rows": 25,
+    })
+    assert labels["demo"] is False
+    assert (
+        "fetch_emitted_labels",
+        {
+            "label_number": "LBL-1",
+            "lot": None,
+            "sap_lot": None,
+            "material_id": "10012345",
+            "work_order": "WO-1",
+            "plant": "A060",
+            "max_rows": 25,
+        },
+    ) in source.calls
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_error"),
+    [
+        (TimeoutError("SECRET-TIMEOUT-TEXT"), "source_timeout"),
+        (SourceUnavailable("SECRET-SOURCE-TEXT"), "source_unavailable"),
+        (CatalogUnavailable("SECRET-CATALOG-TEXT"), "source_error"),
+        (RuntimeError("SECRET-RUNTIME-TEXT"), "source_error"),
+    ],
+)
+def test_s2_tools_source_failures_are_classified_without_leaking_text(
+    exc, expected_error
+):
+    server = build_server(_RaisingSource(exc))
+    payloads = [
+        call(server, "synapse_mb51_movements", {
+            "window_start": "2026-01-01", "window_end": "2026-02-01",
+            "material_id": "10012345",
+        }),
+        call(server, "synapse_pt_stock", {"material_id": "10012345"}),
+        call(server, "synapse_rim_stock", {"plant": "A060"}),
+        call(server, "synapse_labels_lookup", {"label_number": "LBL-1"}),
+    ]
+    for payload in payloads:
+        assert payload["error"] == expected_error
+        encoded = json.dumps(payload)
+        assert "SECRET" not in encoded
+        assert "Traceback" not in encoded
+
+
+@pytest.mark.parametrize("sql", ["SELECT a INTO dbo.out FROM IND.t",
+                                 "SELECT a FROM (SELECT a INTO dbo.out FROM IND.t) q"])
+def test_contract_rejects_select_into(sql):
+    result = call(build_server(DemoCatalog()), "synapse_contract_analyze", {"sql_text": sql})
+    assert not result["read_only_safe"] and not result["serverless_safe"]
+    assert {"forbidden_write_or_exec_statement", "non_allowed_schema_reference"} <= set(result["findings"])
+
+
+@pytest.mark.parametrize("source", ["[dbo].[t]", "IND.t JOIN db.dbo.x ON 1=1",
+                                    "IND.t CROSS APPLY dbo.f()", "IND.t, dbo.x"])
+def test_contract_reports_unknown_schema(source):
+    result = call(build_server(DemoCatalog()), "synapse_contract_analyze",
+                  {"sql_text": f"SELECT a FROM {source}"})
+    assert "non_allowed_schema_reference" in result["findings"]
+    assert not result["serverless_safe"]

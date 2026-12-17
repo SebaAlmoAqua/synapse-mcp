@@ -15,6 +15,12 @@ from contextlib import closing, contextmanager
 from datetime import date
 from decimal import Decimal
 
+from .inventory_labels import (
+    validate_mb51_view_scope, validate_mb51_mode, validate_storage_location,
+    validate_movement_type, validate_reservation_id, validate_calmonth, validate_label_number,
+    validate_mb51_request, validate_pt_stock_request, validate_rim_stock_request,
+    validate_labels_request,
+)
 from .master_trace import (
     MAX_MATERIAL_WINDOW_DAYS, normalize_sap_material_id, pad_sap_material_id,
     validate_material_ids, validate_lot_code,
@@ -27,6 +33,8 @@ from .catalog import (
     validate_schema, validate_table_type,
 )
 from .contracts import (
+    MB51_VIEW_SCOPES, KEY_LABEL_MARKETS,
+    Mb51SummaryRecord, Mb51MovementRecord, PtStockRecord, RimStockRecord, EmittedLabelRecord,
     DEFAULT_SYNAPSE_DATABASE,
     DEFAULT_SYNAPSE_SERVER, SYNAPSE_DATABASE_ENV, SYNAPSE_ODBC_DRIVER_ENV,
     SYNAPSE_SERVER_ENV, CatalogSource, CatalogUnavailable, ColumnInfo,
@@ -218,6 +226,55 @@ def _record(record_type, row, numeric=(), integers=()):
         else:
             values.append(_text(value))
     return record_type(*values)
+
+
+def _inventory_filters(material_column, request, fields):
+    filters, params = [], []
+    material = request["material_id"]
+    if material is not None:
+        filters.append(f"{material_column} IN (?, ?)")
+        params.extend((material, pad_sap_material_id(material)))
+    for column, key in fields:
+        if request[key] is not None:
+            filters.append(f"{column} = ?")
+            params.append(request[key])
+    return " AND ".join(filters), params
+
+
+def _mb51_source(scope, start, end, mode, material, lot, plant, storage, movement,
+                 order, reservation, max_rows):
+    request = validate_mb51_request(scope, mode, start, end, material, lot, plant,
+                                    storage, movement, order, reservation, max_rows)
+    where, params = _inventory_filters("[id_material]", request, (
+        ("[id_lote]", "lot"),
+        ("[id_centro]", "plant"),
+        ("[id_almacen]", "storage_location"),
+        ("[id_clase_movimiento]", "movement_type"),
+        ("[id_orden_fabricacion]", "order_number"),
+        ("[id_reserva]", "reservation_id"),
+    ))
+    source = f"""FROM {MB51_VIEW_SCOPES[request["view_scope"]]}
+        WHERE [fecha_contabilizacion] >= CAST(? AS date)
+          AND [fecha_contabilizacion] < CAST(? AS date) AND {where}"""
+    return source, (request["window_start"], request["window_end"], *params)
+
+
+_AFFIRMATIVE_MARKET_FLAGS = {
+    "1", "si", "sí", "s", "yes", "y", "true", "x", "ok", "habilitado", "habilitada",
+    "apto", "apta", "aprobado", "aprobada",
+}
+
+
+def _label_record(row):
+    fields = [_text(value) for value in row[:28]]
+    weight = fields[7]
+    fields[7] = _number(weight.replace(",", ".")) if weight else None
+    restrictions = tuple(v.strip() for v in fields[16:21] if v and v.strip())
+    markets = tuple(
+        market for market, flag in zip(KEY_LABEL_MARKETS, row[28:], strict=True)
+        if (_text(flag) or "").strip().casefold() in _AFFIRMATIVE_MARKET_FLAGS
+    )
+    return EmittedLabelRecord(*fields[:16], restrictions, *fields[21:], markets)
 
 
 class SynapseCatalog(CatalogSource):
@@ -521,3 +578,144 @@ class SynapseCatalog(CatalogSource):
             WHERE [LoteTrazable] = ? OR [LoteTrazableF5] = ? ORDER BY [Id] DESC
         """
         return self._trace_page(sql, (lot, lot), max_rows, HarvestF5Record, (17, 18, 19), (0,))
+
+    def fetch_mb51_summary(self, *, view_scope, window_start, window_end, material_id=None,
+                           lot=None, plant=None, storage_location=None, movement_type=None,
+                           order_number=None, reservation_id=None, max_rows=50
+                           ) -> tuple[tuple[Mb51SummaryRecord, ...], bool]:
+        self._require_live()
+        source, params = _mb51_source(
+            view_scope, window_start, window_end, "summary", material_id,
+            lot, plant, storage_location, movement_type, order_number, reservation_id, max_rows)
+        sql = f"""
+            SELECT TOP (?) [id_material], MAX([descripcion_material]), [id_centro],
+                [id_almacen], [id_clase_movimiento], [unidad_medida_base], COUNT(*),
+                SUM([cantidad_base]), SUM([importe_moneda_local]),
+                MIN([fecha_contabilizacion]), MAX([fecha_contabilizacion])
+            {source}
+            GROUP BY [id_material], [id_centro], [id_almacen], [id_clase_movimiento], [unidad_medida_base]
+            ORDER BY MAX([fecha_contabilizacion]) DESC, [id_material] ASC,
+                [id_centro] ASC, [id_almacen] ASC, [id_clase_movimiento] ASC, [unidad_medida_base] ASC
+        """
+        return self._trace_page(sql, params, max_rows, Mb51SummaryRecord, (7, 8), (6,))
+
+    def fetch_mb51_detail(self, *, view_scope, window_start, window_end, material_id=None,
+                          lot=None, plant=None, storage_location=None, movement_type=None,
+                          order_number=None, reservation_id=None, max_rows=50
+                          ) -> tuple[tuple[Mb51MovementRecord, ...], bool]:
+        self._require_live()
+        source, params = _mb51_source(
+            view_scope, window_start, window_end, "detail", material_id,
+            lot, plant, storage_location, movement_type, order_number, reservation_id, max_rows)
+        sql = f"""
+            SELECT TOP (?) [id_documento_material], [posicion_documento_material],
+                [ejercicio_documento_material], [id_clase_movimiento], [id_material],
+                [descripcion_material], [id_centro], [id_almacen], [id_lote], [id_entrega],
+                [id_pedido_compras], [id_orden_fabricacion], [id_reserva], [posicion_reserva],
+                [fecha_contabilizacion], [fecha_documento], [hora_entrada], [cantidad_base],
+                [unidad_medida_base], [cantidad_entrada], [unidad_medida_entrada],
+                [importe_moneda_local], [moneda], [referencia_documento]
+            {source}
+            ORDER BY [fecha_contabilizacion] DESC, [id_documento_material] DESC,
+                [posicion_documento_material] ASC
+        """
+        return self._trace_page(sql, params, max_rows, Mb51MovementRecord, (17, 19, 21))
+
+    def fetch_pt_stock(self, *, material_id=None, lot=None, plant=None, storage_location=None,
+                       snapshot_date=None, max_rows=50) -> tuple[tuple[PtStockRecord, ...], bool]:
+        self._require_live()
+        request = validate_pt_stock_request(material_id, lot, plant, storage_location,
+                                            snapshot_date, max_rows)
+        where, params = _inventory_filters("[Material]", request, (
+            ("[Número_de_lote]", "lot"),
+            ("[Centro]", "plant"),
+            ("[Almacén]", "storage_location"),
+        ))
+        snapshot = "(SELECT MAX(x.[Fecha_Snapshot]) FROM [BW].[vStock_PT_Acuicola_OH20] AS x)"
+        if snapshot_date is not None:
+            snapshot = "CAST(? AS date)"
+            params.append(request["snapshot_date"])
+        sql = f"""
+            SELECT TOP (?) [Fecha_Snapshot], [Centro], [Centro_Texto], [Almacén],
+                [Almacén_Texto], [Material], [Material_Texto], [Número_de_lote],
+                [Estado_del_Lote], [Estado_del_Lote_texto], [Fecha_fabricación],
+                [Fecha_Caducidad], [Vida_útil_restante], [Clasificación_vida_útil_texto],
+                [Calidad], [Nivel_4_-_Calibre_Calidad_texto], [Corte], [Mercado], [Especie],
+                [Unidad_de_medida_bas], [Total_Stock], [Stock_Libre_utilización],
+                [Stock_Inspección], [Stock_Transito], [Stock_Bloqueado], [Total_Stock_CJ],
+                [Stock_Inspección_CJ], [Stock_Transito_CJ], [Stock_Bloqueado_CJ]
+            FROM [BW].[vStock_PT_Acuicola_OH20]
+            WHERE {where} AND [Fecha_Snapshot] = {snapshot}
+            ORDER BY [Total_Stock] DESC, [Material] ASC, [Número_de_lote] ASC,
+                [Centro] ASC, [Almacén] ASC, [Estado_del_Lote] ASC, [Fecha_Caducidad] ASC
+        """
+        return self._trace_page(sql, params, max_rows, PtStockRecord, range(20, 29))
+
+    def fetch_rim_stock(self, *, material_ids=(), plant=None, storage_location=None,
+                        calmonth=None, max_rows=50) -> tuple[tuple[RimStockRecord, ...], bool]:
+        self._require_live()
+        filters, params = [], []
+        request = validate_rim_stock_request(
+            None if material_ids == () else material_ids, plant, storage_location, calmonth, max_rows
+        )
+        ids = request["material_ids"]
+        if ids:
+            markers = ", ".join("?" for _ in ids)
+            filters.append("TRY_CONVERT(bigint, LTRIM(RTRIM(CAST(s.[/BIC/ZMATERIAL] "
+                           f"AS varchar(50))))) IN ({markers})")
+            params.extend(int(value) for value in ids)
+        if plant is not None:
+            filters.append("s.[PLANT] = ?")
+            params.append(request["plant"])
+        if storage_location is not None:
+            filters.append("s.[STOR_LOC] = ?")
+            params.append(request["storage_location"])
+        cte = join = ""
+        if calmonth is None:
+            cte = """WITH latest_month AS (
+                SELECT [PLANT], MAX([CALMONTH]) AS max_calmonth
+                FROM [BW].[vInformeStockRIM_OH13] GROUP BY [PLANT])"""
+            join = """JOIN latest_month AS lm ON s.[PLANT] = lm.[PLANT]
+                AND s.[CALMONTH] = lm.max_calmonth"""
+        else:
+            filters.append("s.[CALMONTH] = ?")
+            params.append(request["calmonth"])
+        sql = f"""
+            {cte}
+            SELECT TOP (?) s.[PLANT], s.[CALMONTH], s.[STOR_LOC], s.[/BIC/ZMATERIAL],
+                s.[ZMATERIAL_T], s.[BASE_UOM], s.[STOCK_LIBRE], s.[STOCK_TRANSITO]
+            FROM [BW].[vInformeStockRIM_OH13] AS s {join}
+            WHERE {' AND '.join(filters)}
+            ORDER BY s.[PLANT], s.[/BIC/ZMATERIAL], s.[STOR_LOC], s.[BASE_UOM]
+        """
+        return self._trace_page(sql, params, max_rows, RimStockRecord, (6, 7))
+
+    def fetch_emitted_labels(self, *, label_number=None, lot=None, sap_lot=None,
+                             material_id=None, work_order=None, plant=None, max_rows=50
+                             ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
+        self._require_live()
+        request = validate_labels_request(label_number, lot, sap_lot, material_id,
+                                          work_order, plant, max_rows)
+        where, params = _inventory_filters("[Código SAP material]", request, (
+            ("[N° Etiqueta]", "label_number"),
+            ("[Lote Trazable]", "lot"),
+            ("[Lote Sap]", "sap_lot"),
+            ("[Orden Trabajo]", "work_order"),
+            ("[Centro]", "plant"),
+        ))
+        markets = ", ".join(f"[{market}]" for market in KEY_LABEL_MARKETS)
+        sql = f"""
+            SELECT TOP (?) [N° Etiqueta], [Centro], [Estado], [Código SAP material],
+                [Texto breve de material], [Fe.fabricación], [FeCaduc/FePreferCons],
+                TRY_CONVERT(float, REPLACE([Peso Neto real de la Caja], ',', '.')),
+                [Lote Trazable], [Lote Sap], [Planta Elaboradora], [Centro de Cultivo],
+                [Jaulas de Cultivo], [Global GAP], [Certificación ASC], [Certificación BAP],
+                [Restricción 1], [Restricción 2], [Restricción 3], [Restricción 4], [Restricción 5],
+                [N° Transporte], [Orden Trabajo], [Status de envío], [Código de embalaje superior],
+                [Envases por Embalaje], [Pedido], [Referencia PO], {markets}
+            FROM [IND].[vZPR_CONSULTA_ETIQ_N]
+            WHERE {where} ORDER BY [N° Etiqueta] ASC
+        """
+        limit = validate_max_rows(max_rows) + 1
+        rows = self._read_rows(sql, (limit, *params), limit)
+        return tuple(_label_record(row) for row in rows[:max_rows]), len(rows) > max_rows

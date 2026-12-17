@@ -127,6 +127,61 @@ PRODUCT_360 = {
          "window_start": "2026-01-01", "window_end": "2026-04-01"},
     },
 }
+MB51 = {
+    "jsonrpc": "2.0",
+    "id": 13,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_mb51_movements",
+        "arguments": {
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "plant": "A060",
+            "mode": "summary",
+        },
+    },
+}
+PT_STOCK = {
+    "jsonrpc": "2.0",
+    "id": 14,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_pt_stock",
+        "arguments": {"material_id": "10012345", "snapshot_date": "2026-01-15"},
+    },
+}
+RIM_STOCK = {
+    "jsonrpc": "2.0",
+    "id": 15,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_rim_stock",
+        "arguments": {"plant": "A060", "calmonth": "202601"},
+    },
+}
+LABELS = {
+    "jsonrpc": "2.0",
+    "id": 16,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_labels_lookup",
+        "arguments": {"label_number": "LBL-2026-0001"},
+    },
+}
+CONTRACT = {
+    "jsonrpc": "2.0",
+    "id": 17,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_contract_analyze",
+        "arguments": {
+            "sql_text": (
+                "SELECT TOP (5) material_id FROM IND.vMB51 "
+                "WHERE note = 'DELETE FROM IND.vMB51'"
+            )
+        },
+    },
+}
 
 
 def _send(process, message):
@@ -196,7 +251,7 @@ def _payload(reply):
     return json.loads(reply["result"]["content"][0]["text"])
 
 
-def test_stdio_demo_server_lists_and_calls_all_eight_tools():
+def test_stdio_demo_server_lists_and_calls_all_thirteen_tools():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("SYNAPSE_LIVE_SQL", None)
     env.pop("SYNAPSE_REVEAL_SQL", None)
@@ -231,6 +286,11 @@ def test_stdio_demo_server_lists_and_calls_all_eight_tools():
             "synapse_order_status",
             "synapse_lot_trace",
             "synapse_product_360",
+            "synapse_mb51_movements",
+            "synapse_pt_stock",
+            "synapse_rim_stock",
+            "synapse_labels_lookup",
+            "synapse_contract_analyze",
         }
 
         fields = next(t for t in tools if t["name"] == "synapse_tables")["inputSchema"]["properties"]
@@ -318,6 +378,37 @@ def test_stdio_demo_server_lists_and_calls_all_eight_tools():
         assert dossier["demo"] is True
         assert dossier["material_id"] == "10012345"
         assert dossier["partial"] is False
+
+        _send(process, MB51)
+        mb51 = _payload(_reply(process, 13))
+        assert mb51["status"] == "ok"
+        assert mb51["demo"] is True
+        assert mb51["mode"] == "summary"
+        assert "id_usuario" not in json.dumps(mb51)
+
+        _send(process, PT_STOCK)
+        pt = _payload(_reply(process, 14))
+        assert pt["status"] == "ok"
+        assert pt["demo"] is True
+        assert pt["total_stock"] == 1200.0
+
+        _send(process, RIM_STOCK)
+        rim = _payload(_reply(process, 15))
+        assert rim["status"] == "ok"
+        assert rim["demo"] is True
+        assert rim["materials"]
+
+        _send(process, LABELS)
+        labels = _payload(_reply(process, 16))
+        assert labels["status"] == "ok"
+        assert labels["demo"] is True
+        assert labels["total_labels"] == 1
+
+        _send(process, CONTRACT)
+        contract = _payload(_reply(process, 17))
+        assert contract["status"] == "ok"
+        assert contract["read_only_safe"] is True
+        assert contract["findings"] == []
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
