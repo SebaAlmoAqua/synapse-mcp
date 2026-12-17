@@ -81,6 +81,52 @@ INVALID = {
     "method": "tools/call",
     "params": {"name": "synapse_tables", "arguments": {"schema": "dbo"}},
 }
+MATERIAL_MASTER = {
+    "jsonrpc": "2.0",
+    "id": 8,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_material_master",
+        "arguments": {"material_ids": ["000000000010012345"]},
+    },
+}
+ORDER_STATUS = {
+    "jsonrpc": "2.0",
+    "id": 9,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_order_status",
+        "arguments": {"order_number": "40001234", "max_rows": 50},
+    },
+}
+ORDER_STATUS_INVALID = {
+    "jsonrpc": "2.0",
+    "id": 10,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_order_status",
+        "arguments": {"order_number": "40001234", "max_rows": "5"},
+    },
+}
+LOT_TRACE = {
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_lot_trace",
+        "arguments": {"lot": "LOT-2026-001"},
+    },
+}
+PRODUCT_360 = {
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_product_360",
+        "arguments": {"material_id": "10012345",
+         "window_start": "2026-01-01", "window_end": "2026-04-01"},
+    },
+}
 
 
 def _send(process, message):
@@ -150,7 +196,7 @@ def _payload(reply):
     return json.loads(reply["result"]["content"][0]["text"])
 
 
-def test_stdio_demo_server_lists_and_calls_all_four_tools():
+def test_stdio_demo_server_lists_and_calls_all_eight_tools():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("SYNAPSE_LIVE_SQL", None)
     env.pop("SYNAPSE_REVEAL_SQL", None)
@@ -181,12 +227,29 @@ def test_stdio_demo_server_lists_and_calls_all_four_tools():
             "synapse_tables",
             "synapse_columns",
             "synapse_view_definition",
+            "synapse_material_master",
+            "synapse_order_status",
+            "synapse_lot_trace",
+            "synapse_product_360",
         }
 
         fields = next(t for t in tools if t["name"] == "synapse_tables")["inputSchema"]["properties"]
         assert fields["page"]["type"] == "integer"
         assert fields["table_type"]["type"] == "string"
-        for key, page in enumerate(("1", 1.0, None), 8):
+        order_fields = next(
+            t for t in tools if t["name"] == "synapse_order_status"
+        )["inputSchema"]["properties"]
+        assert order_fields["max_rows"]["type"] == "integer"
+        assert order_fields["include_plan_compliance"]["type"] == "boolean"
+        master_fields = next(
+            t for t in tools if t["name"] == "synapse_material_master"
+        )["inputSchema"]["properties"]
+        assert master_fields["include_oh08"]["type"] == "boolean"
+        lot_fields = next(
+            t for t in tools if t["name"] == "synapse_lot_trace"
+        )["inputSchema"]["properties"]
+        assert lot_fields["include_harvest_f5"]["type"] == "boolean"
+        for key, page in enumerate(("1", 1.0, None), 13):
             params = {**TABLES["params"], "arguments": {"page": page}}
             _send(process, {**TABLES, "id": key, "params": params})
             assert _payload(_reply(process, key))["error"] == "invalid_pagination"
@@ -223,6 +286,38 @@ def test_stdio_demo_server_lists_and_calls_all_four_tools():
         _send(process, INVALID)
         invalid = _payload(_reply(process, 7))
         assert invalid["error"] == "invalid_schema"
+
+        _send(process, MATERIAL_MASTER)
+        master = _payload(_reply(process, 8))
+        assert master["status"] == "ok"
+        assert master["demo"] is True
+        assert master["totals"]["matched_master"] == 1
+        assert master["materials"][0]["material_id"] == "10012345"
+
+        _send(process, ORDER_STATUS)
+        order = _payload(_reply(process, 9))
+        assert order["status"] == "ok"
+        assert order["demo"] is True
+        assert order["total_budget"] == 1000.0
+        assert order["total_actual"] == 250.0
+
+        _send(process, ORDER_STATUS_INVALID)
+        order_invalid = _payload(_reply(process, 10))
+        assert order_invalid["error"] == "invalid_limit"
+
+        _send(process, LOT_TRACE)
+        trace = _payload(_reply(process, 11))
+        assert trace["status"] == "ok"
+        assert trace["demo"] is True
+        assert trace["lot"] == "LOT-2026-001"
+        assert trace["findings"] == []
+
+        _send(process, PRODUCT_360)
+        dossier = _payload(_reply(process, 12))
+        assert dossier["status"] == "ok"
+        assert dossier["demo"] is True
+        assert dossier["material_id"] == "10012345"
+        assert dossier["partial"] is False
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

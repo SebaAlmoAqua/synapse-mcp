@@ -1,9 +1,10 @@
 """MCP stdio server exposing the read-only Synapse serverless catalog.
 
-Four read-only metadata tools with no arbitrary SQL execution. Run with
-``--demo`` for the deterministic synthetic catalog. Live reads require the
-separate SYNAPSE_LIVE_SQL opt-in enforced by the adapter; view SQL reveal
-additionally requires SYNAPSE_REVEAL_SQL.
+Eight read-only tools with no arbitrary SQL execution: four catalog metadata
+tools plus bounded SAP material master, order status, lot trace, and product
+360 evidence tools. Run with ``--demo`` for the deterministic synthetic
+catalog. Live reads require the separate SYNAPSE_LIVE_SQL opt-in enforced by
+the adapter; view SQL reveal additionally requires SYNAPSE_REVEAL_SQL.
 """
 
 from __future__ import annotations
@@ -40,18 +41,40 @@ from .contracts import (
     reveal_sql_allowed,
 )
 from .demo import DemoCatalog
+from .master_trace import (
+    DEFAULT_MATERIAL_WINDOW_DAYS,
+    PRODUCT_360_MAX_DAYS,
+    MAX_MATERIAL_WINDOW_DAYS,
+    MAX_ROWS_LIMIT,
+    format_lot_trace_response,
+    format_material_master_response,
+    format_order_status_response,
+    format_product_360_response,
+    normalize_sap_material_id,
+    validate_date_window,
+    validate_lot_code,
+    validate_material_ids,
+    validate_max_rows,
+    validate_order_status_request,
+    validate_strict_bool,
+)
 
 INSTRUCTIONS = (
-    "Read-only Azure Synapse serverless catalog metadata. Use "
-    "synapse_catalog_status for source mode and schema object counts, "
-    "synapse_tables to list/filter tables and views across BW, IND and "
-    "IND_GOLD, synapse_columns for column metadata of one table or view, and "
-    "synapse_view_definition for view SQL hash, referenced objects and "
-    "opt-in SQL reveal (requires SYNAPSE_REVEAL_SQL=1 plus include_sql=true). "
-    "There is no arbitrary SQL execution and no table row data access. "
-    "Outside --demo, live reads require SYNAPSE_LIVE_SQL=1; an unavailable "
-    "source returns source_unavailable with demo=false and never falls back "
-    "to the synthetic demo catalog."
+    "Read-only Azure Synapse serverless catalog metadata and bounded SAP "
+    "evidence tools. Use synapse_catalog_status for source mode and schema "
+    "object counts, synapse_tables to list/filter tables and views across BW, "
+    "IND and IND_GOLD, synapse_columns for column metadata of one table or "
+    "view, and synapse_view_definition for view SQL hash, referenced objects "
+    "and opt-in SQL reveal (requires SYNAPSE_REVEAL_SQL=1 plus "
+    "include_sql=true). Use synapse_material_master for bounded material "
+    "master vs OH08 drift checks, synapse_order_status for order status and "
+    "plan compliance (requires order_number, material_id, or an explicit "
+    "window of at most 90 days), synapse_lot_trace for bounded PT/accounting/"
+    "harvest F5 lot evidence, and synapse_product_360 for one material "
+    "cross-source dossier. There is no arbitrary SQL execution and no "
+    "unbounded query. Outside --demo, live reads require SYNAPSE_LIVE_SQL=1; "
+    "an unavailable source returns source_unavailable with demo=false and "
+    "never falls back to the synthetic demo catalog."
 )
 
 SOURCE_UNAVAILABLE_DETAIL = (
@@ -67,6 +90,17 @@ _ToolInt = Annotated[Any, WithJsonSchema({"type": "integer"})]
 _ToolString = Annotated[Any, WithJsonSchema({"type": "string"})]
 _OptionalString = Annotated[Any, WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}]})]
 _ToolBool = Annotated[Any, WithJsonSchema({"type": "boolean"})]
+_ToolIds = Annotated[
+    Any,
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ]
+        }
+    ),
+]
 
 
 def _error_payloads(source: CatalogSource) -> tuple[Callable[[], dict], Callable[[], dict], Callable[[], dict]]:
@@ -121,6 +155,27 @@ class _UnavailableCatalog:
     def get_view_definition(self, **kwargs):
         raise SourceUnavailable()
 
+    def fetch_material_master(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_oh08_summary(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_order_status(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_plan_compliance(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_pt_lot_summary(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_lot_accounting(self, **kwargs):
+        raise SourceUnavailable()
+
+    def fetch_harvest_f5(self, **kwargs):
+        raise SourceUnavailable()
+
 
 def build_server(
     source: CatalogSource, *, environ: Mapping[str, str] | None = None
@@ -138,6 +193,17 @@ def build_server(
 
     def gate_open() -> bool:
         return bool(source.is_demo) or source.live_available()
+
+    def failure_payload(exc: BaseException) -> dict:
+        if isinstance(exc, SynapseQueryError):
+            return {"error": exc.code, "detail": str(exc)}
+        if isinstance(exc, TimeoutError):
+            return timeout_payload()
+        if isinstance(exc, SourceUnavailable):
+            return unavailable_payload()
+        if isinstance(exc, CatalogUnavailable):
+            return failed_payload()
+        return failed_payload()
 
     @server.tool(
         description=(
@@ -326,6 +392,220 @@ def build_server(
             defn,
             include_sql=include_sql,
             reveal_allowed=reveal_enabled(),
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Compare bounded SAP material master records against OH08 movement "
+            "summaries for up to 36 material IDs and report drift findings."
+        )
+    )
+    def synapse_material_master(
+        material_ids: _ToolIds,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
+        include_oh08: _ToolBool = True,
+    ) -> dict:
+        try:
+            canonical_ids = validate_material_ids(material_ids)
+            oh08_flag = validate_strict_bool(include_oh08, "include_oh08")
+            start, end = validate_date_window(
+                window_start,
+                window_end,
+                max_days=MAX_MATERIAL_WINDOW_DAYS,
+                default_days=DEFAULT_MATERIAL_WINDOW_DAYS,
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            master_records = source.fetch_material_master(material_ids=canonical_ids)
+            oh08_records = ()
+            if oh08_flag:
+                oh08_records = source.fetch_oh08_summary(
+                    material_ids=canonical_ids,
+                    window_start=start,
+                    window_end=end,
+                )
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_material_master_response(
+            requested_ids=canonical_ids,
+            master_records=master_records,
+            oh08_records=oh08_records,
+            include_oh08=oh08_flag,
+            window_start=start,
+            window_end=end,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Summarize bounded CO order statuses and plan compliance. Requires "
+            "order_number, material_id, or an explicit date window of at most "
+            "90 days; unbounded requests are rejected."
+        )
+    )
+    def synapse_order_status(
+        order_number: _OptionalString = None,
+        material_id: _OptionalString = None,
+        plant: _OptionalString = None,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
+        include_plan_compliance: _ToolBool = True,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            filters = validate_order_status_request(
+                order_number,
+                material_id,
+                plant,
+                window_start,
+                window_end,
+                include_plan_compliance,
+                max_rows,
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            order_records, order_truncated = source.fetch_order_status(
+                order_number=filters["order_number"],
+                material_id=filters["material_id"],
+                plant=filters["plant"],
+                window_start=filters["window_start"],
+                window_end=filters["window_end"],
+                max_rows=filters["max_rows"],
+            )
+            plan_records = ()
+            plan_truncated = False
+            if filters["include_plan_compliance"]:
+                plan_records, plan_truncated = source.fetch_plan_compliance(
+                    order_number=filters["order_number"],
+                    material_id=filters["material_id"],
+                    plant=filters["plant"],
+                    window_start=filters["window_start"],
+                    window_end=filters["window_end"],
+                    max_rows=filters["max_rows"],
+                )
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_order_status_response(
+            order_records=order_records,
+            plan_records=plan_records,
+            filters=filters,
+            include_plan_compliance=filters["include_plan_compliance"],
+            truncated=order_truncated,
+            plan_truncated=plan_truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Trace one bounded lot across PT summary, lot accounting, and "
+            "harvest F5 certifications, reporting evidence gaps."
+        )
+    )
+    def synapse_lot_trace(
+        lot: _ToolString,
+        include_harvest_f5: _ToolBool = True,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            lot_code = validate_lot_code(lot)
+            harvest_flag = validate_strict_bool(
+                include_harvest_f5, "include_harvest_f5"
+            )
+            limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            pt_records, pt_truncated = source.fetch_pt_lot_summary(
+                lot=lot_code, max_rows=limit
+            )
+            accounting_records, acc_truncated = source.fetch_lot_accounting(
+                lot=lot_code, max_rows=limit
+            )
+            harvest_records = ()
+            f5_truncated = False
+            if harvest_flag:
+                harvest_records, f5_truncated = source.fetch_harvest_f5(
+                    lot=lot_code, max_rows=limit
+                )
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_lot_trace_response(
+            lot=lot_code,
+            pt_records=pt_records,
+            accounting_records=accounting_records,
+            harvest_records=harvest_records,
+            include_harvest_f5=harvest_flag,
+            pt_truncated=pt_truncated,
+            accounting_truncated=acc_truncated,
+            harvest_truncated=f5_truncated,
+            demo=bool(source.is_demo),
+        )
+
+    @server.tool(
+        description=(
+            "Combine bounded material master, OH08, PT production, and plan "
+            "compliance evidence for one material (90-day default and maximum, exclusive end)."
+        )
+    )
+    def synapse_product_360(
+        material_id: _ToolString,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
+    ) -> dict:
+        try:
+            canonical_id = normalize_sap_material_id(material_id)
+            start, end = validate_date_window(
+                window_start,
+                window_end,
+                max_days=PRODUCT_360_MAX_DAYS,
+                default_days=PRODUCT_360_MAX_DAYS - 1,  # Include today.
+            )
+        except SynapseQueryError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if not gate_open():
+            return unavailable_payload()
+        try:
+            material_ids = (canonical_id,)
+            master_records = source.fetch_material_master(material_ids=material_ids)
+            oh08_records = source.fetch_oh08_summary(
+                material_ids=material_ids,
+                window_start=start,
+                window_end=end,
+            )
+            pt_records, pt_truncated = source.fetch_pt_lot_summary(
+                material_id=canonical_id,
+                window_start=start,
+                window_end=end,
+                max_rows=50,
+            )
+            plan_records, plan_truncated = source.fetch_plan_compliance(
+                material_id=canonical_id,
+                window_start=start,
+                window_end=end,
+                max_rows=50,
+            )
+        except Exception as exc:
+            return failure_payload(exc)
+        return format_product_360_response(
+            material_id=canonical_id,
+            window_start=start,
+            window_end=end,
+            master_records=master_records,
+            oh08_records=oh08_records,
+            pt_records=pt_records,
+            pt_truncated=pt_truncated,
+            plan_truncated=plan_truncated,
+            plan_records=plan_records,
             demo=bool(source.is_demo),
         )
 

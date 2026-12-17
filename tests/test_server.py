@@ -12,6 +12,13 @@ from synapse_reader.contracts import (
     SYNAPSE_REVEAL_SQL_ENV,
     CatalogUnavailable,
     ColumnInfo,
+    HarvestF5Record,
+    LotAccountingRecord,
+    MaterialMasterRecord,
+    Oh08SummaryRecord,
+    OrderStatusRecord,
+    PlanComplianceRecord,
+    PtLotSummaryRecord,
     SchemaObjectCount,
     SourceUnavailable,
     TableSummary,
@@ -25,6 +32,10 @@ EXPECTED_TOOLS = {
     "synapse_tables",
     "synapse_columns",
     "synapse_view_definition",
+    "synapse_material_master",
+    "synapse_order_status",
+    "synapse_lot_trace",
+    "synapse_product_360",
 }
 
 
@@ -145,8 +156,29 @@ class _RaisingSource:
     def get_view_definition(self, **kwargs):
         raise self.exc
 
+    def fetch_material_master(self, **kwargs):
+        raise self.exc
 
-def test_lists_exactly_the_four_read_only_catalog_tools():
+    def fetch_oh08_summary(self, **kwargs):
+        raise self.exc
+
+    def fetch_order_status(self, **kwargs):
+        raise self.exc
+
+    def fetch_plan_compliance(self, **kwargs):
+        raise self.exc
+
+    def fetch_pt_lot_summary(self, **kwargs):
+        raise self.exc
+
+    def fetch_lot_accounting(self, **kwargs):
+        raise self.exc
+
+    def fetch_harvest_f5(self, **kwargs):
+        raise self.exc
+
+
+def test_lists_exactly_the_eight_read_only_catalog_tools():
     server = build_server(DemoCatalog())
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
@@ -494,3 +526,510 @@ def test_invalid_page_types_reach_domain(page):
 ])
 def test_string_errors_reach_domain(tool, args, code):
     assert call(build_server(DemoCatalog()), tool, args)["error"] == code
+
+
+class _TraceForbiddenSource:
+    """Fails the test if S1 validation touches the source before rejecting."""
+
+    is_demo = False
+    server_name = "srv"
+    database_name = "db"
+
+    def __raise(self):
+        raise AssertionError("source touched before parameter validation")
+
+    def live_available(self):
+        self.__raise()
+
+    def fetch_material_master(self, **kwargs):
+        self.__raise()
+
+    def fetch_oh08_summary(self, **kwargs):
+        self.__raise()
+
+    def fetch_order_status(self, **kwargs):
+        self.__raise()
+
+    def fetch_plan_compliance(self, **kwargs):
+        self.__raise()
+
+    def fetch_pt_lot_summary(self, **kwargs):
+        self.__raise()
+
+    def fetch_lot_accounting(self, **kwargs):
+        self.__raise()
+
+    def fetch_harvest_f5(self, **kwargs):
+        self.__raise()
+
+
+class _TraceAvailableSource:
+    is_demo = False
+    server_name = "live-synapse"
+    database_name = "ondemand"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def live_available(self) -> bool:
+        return True
+
+    def fetch_material_master(self, *, material_ids):
+        self.calls.append(("fetch_material_master", {"material_ids": material_ids}))
+        return (
+            MaterialMasterRecord(
+                requested_material=material_ids[0],
+                material_id=material_ids[0],
+                innova_code="INN-1",
+                innova_v1="V1-1",
+            ),
+        )
+
+    def fetch_oh08_summary(self, *, material_ids, window_start, window_end):
+        self.calls.append(
+            (
+                "fetch_oh08_summary",
+                {
+                    "material_ids": material_ids,
+                    "window_start": window_start,
+                    "window_end": window_end,
+                },
+            )
+        )
+        return (
+            Oh08SummaryRecord(material_id=material_ids[0], movement_count=1),
+        )
+
+    def fetch_order_status(self, **kwargs):
+        self.calls.append(("fetch_order_status", kwargs))
+        return (
+            (
+                OrderStatusRecord(
+                    order_number=kwargs.get("order_number") or "40001234",
+                    status="OPEN",
+                    budget=10.0,
+                    actual=5.0,
+                ),
+            ),
+            False,
+        )
+
+    def fetch_plan_compliance(self, **kwargs):
+        self.calls.append(("fetch_plan_compliance", kwargs))
+        return (
+            (
+                PlanComplianceRecord(
+                    order_number=kwargs.get("order_number"),
+                    material_id=kwargs.get("material_id"),
+                    plan_kg=10.0,
+                    real_kg=5.0,
+                ),
+            ),
+            False,
+        )
+
+    def fetch_pt_lot_summary(self, **kwargs):
+        self.calls.append(("fetch_pt_lot_summary", kwargs))
+        return (
+            (
+                PtLotSummaryRecord(
+                    lot="LOT-1",
+                    material_id=kwargs.get("material_id"),
+                    total_label_weight=10.0,
+                    total_cases=1.0,
+                ),
+            ),
+            False,
+        )
+
+    def fetch_lot_accounting(self, *, lot, max_rows=50):
+        self.calls.append(("fetch_lot_accounting", {"lot": lot, "max_rows": max_rows}))
+        return ((LotAccountingRecord(lot=lot, kilos=10.0, cases=1.0),), False)
+
+    def fetch_harvest_f5(self, *, lot, max_rows=50):
+        self.calls.append(("fetch_harvest_f5", {"lot": lot, "max_rows": max_rows}))
+        return (
+            (HarvestF5Record(record_id=1, lot_traceable=lot, cert_ggn="GGN-1"),),
+            False,
+        )
+
+
+def test_material_master_tool_demo_covers_clean_drift_and_unknown_fixtures():
+    server = build_server(DemoCatalog())
+    clean = call(
+        server,
+        "synapse_material_master",
+        {"material_ids": ["000000000010012345"],
+         "window_start": "2026-01-01", "window_end": "2026-04-01"},
+    )
+    assert clean["status"] == "ok"
+    assert clean["demo"] is True
+    assert clean["totals"] == {
+        "requested": 1,
+        "matched_master": 1,
+        "matched_oh08": 1,
+        "with_findings": 0,
+    }
+    assert clean["materials"][0]["material_id"] == "10012345"
+    assert clean["materials"][0]["findings"] == []
+    assert clean["warning"]
+
+    drift = call(server, "synapse_material_master", {"material_ids": "10099999",
+         "window_start": "2026-01-01", "window_end": "2026-04-01"})
+    assert drift["materials"][0]["findings"] == [
+        "missing_innova_mapping",
+        "sernapesca_mismatch",
+        "standard_mismatch",
+    ]
+
+    unknown = call(server, "synapse_material_master", {"material_ids": ["10000000"]})
+    assert unknown["status"] == "no_matching_evidence"
+    assert unknown["materials"][0]["findings"] == [
+        "missing_in_master",
+        "missing_in_oh08",
+    ]
+
+    without_oh08 = call(
+        server,
+        "synapse_material_master",
+        {"material_ids": "10012345", "include_oh08": False},
+    )
+    assert "missing_in_oh08" not in without_oh08["materials"][0]["findings"]
+
+
+@pytest.mark.parametrize(
+    "arguments,expected_code",
+    [
+        ({"material_ids": None}, "invalid_material_id"),
+        ({"material_ids": True}, "invalid_material_id"),
+        ({"material_ids": 10012345}, "invalid_material_id"),
+        ({"material_ids": "0000"}, "invalid_material_id"),
+        ({"material_ids": [str(i) for i in range(1, 38)]}, "invalid_material_id"),
+        ({"material_ids": "10012345", "include_oh08": "true"}, "invalid_include_oh08"),
+        ({"material_ids": "10012345", "include_oh08": 1}, "invalid_include_oh08"),
+        ({"material_ids": "10012345", "include_oh08": None}, "invalid_include_oh08"),
+        ({"material_ids": "10012345", "window_start": "2026-01-01"}, "invalid_window"),
+        (
+            {
+                "material_ids": "10012345",
+                "window_start": "2026-01-01",
+                "window_end": "2026-02-30",
+            },
+            "invalid_date",
+        ),
+        (
+            {
+                "material_ids": "10012345",
+                "window_start": "2026-01-01",
+                "window_end": "2027-02-01",
+            },
+            "invalid_window",
+        ),
+    ],
+)
+def test_material_master_rejects_invalid_inputs_before_source(arguments, expected_code):
+    payload = call(
+        build_server(_TraceForbiddenSource()), "synapse_material_master", arguments
+    )
+    assert payload == {"error": expected_code, "detail": payload["detail"]}
+    assert payload["detail"]
+
+
+def test_order_status_tool_demo_summarizes_and_enforces_cost_guards():
+    server = build_server(DemoCatalog())
+    payload = call(server, "synapse_order_status", {"order_number": "40001234"})
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["total_budget"] == 1000.0
+    assert payload["total_actual"] == 250.0
+    assert payload["summary_by_status"]["OPEN"]["count"] == 1
+    assert payload["total_plan_kg"] == 1000.0
+    assert payload["total_real_kg"] == 920.0
+    assert payload["compliance_pct"] == 92.0
+    assert payload["filters"]["order_number"] == "40001234"
+    assert payload["warning"]
+
+    by_material = call(
+        server,
+        "synapse_order_status",
+        {"material_id": "000000000010012345", "plant": "a060"},
+    )
+    assert by_material["status"] == "ok"
+    assert by_material["filters"]["material_id"] == "10012345"
+    assert by_material["filters"]["plant"] == "A060"
+
+    truncated = call(
+        server,
+        "synapse_order_status",
+        {"order_number": "40001234", "max_rows": 50},
+    )
+    assert truncated["truncated"] is False
+
+
+@pytest.mark.parametrize(
+    "arguments,expected_code",
+    [
+        ({}, "unbounded_query"),
+        ({"plant": "A060"}, "unbounded_query"),
+        ({"order_number": "40001234", "window_start": "2026-01-01"}, "invalid_window"),
+        (
+            {
+                "order_number": "40001234",
+                "window_start": "2026-01-01",
+                "window_end": "2026-04-02",
+            },
+            "invalid_window",
+        ),
+        ({"order_number": "--"}, "invalid_order_number"),
+        ({"order_number": "40001234", "plant": "A-060"}, "invalid_plant"),
+        ({"order_number": "40001234", "material_id": "0000"}, "invalid_material_id"),
+        (
+            {"order_number": "40001234", "include_plan_compliance": "true"},
+            "invalid_include_plan_compliance",
+        ),
+        (
+            {"order_number": "40001234", "include_plan_compliance": 1},
+            "invalid_include_plan_compliance",
+        ),
+        ({"order_number": "40001234", "max_rows": "5"}, "invalid_limit"),
+        ({"order_number": "40001234", "max_rows": 5.0}, "invalid_limit"),
+        ({"order_number": "40001234", "max_rows": True}, "invalid_limit"),
+        ({"order_number": "40001234", "max_rows": False}, "invalid_limit"),
+        ({"order_number": "40001234", "max_rows": None}, "invalid_limit"),
+        ({"order_number": "40001234", "max_rows": 0}, "invalid_limit"),
+        ({"order_number": "40001234", "max_rows": 101}, "invalid_limit"),
+    ],
+)
+def test_order_status_rejects_invalid_inputs_before_source(arguments, expected_code):
+    payload = call(build_server(_TraceForbiddenSource()), "synapse_order_status", arguments)
+    assert payload == {"error": expected_code, "detail": payload["detail"]}
+
+
+def test_lot_trace_tool_demo_and_validation():
+    server = build_server(DemoCatalog())
+    payload = call(server, "synapse_lot_trace", {"lot": "LOT-2026-001"})
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["lot"] == "LOT-2026-001"
+    assert payload["findings"] == []
+    assert payload["pt_total_kilos"] == 1200.0
+    assert payload["accounting_total_kilos"] == 1200.0
+    assert payload["certifications"]["ggn"] == ["GGN-DEMO-1"]
+    assert payload["warning"]
+
+    without_f5 = call(
+        server,
+        "synapse_lot_trace",
+        {"lot": "LOT-2026-001", "include_harvest_f5": False},
+    )
+    assert without_f5["harvest_f5_records"] == []
+    assert "missing_harvest_f5_evidence" not in without_f5["findings"]
+
+
+@pytest.mark.parametrize(
+    "arguments,expected_code",
+    [
+        ({"lot": None}, "invalid_lot"),
+        ({"lot": 1}, "invalid_lot"),
+        ({"lot": "--"}, "invalid_lot"),
+        ({"lot": "LOT..1"}, "invalid_lot"),
+        ({"lot": "x" * 41}, "invalid_lot"),
+        ({"lot": "LOT-2026-001", "include_harvest_f5": "true"}, "invalid_include_harvest_f5"),
+        ({"lot": "LOT-2026-001", "include_harvest_f5": None}, "invalid_include_harvest_f5"),
+        ({"lot": "LOT-2026-001", "max_rows": "5"}, "invalid_limit"),
+        ({"lot": "LOT-2026-001", "max_rows": True}, "invalid_limit"),
+        ({"lot": "LOT-2026-001", "max_rows": 0}, "invalid_limit"),
+        ({"lot": "LOT-2026-001", "max_rows": 101}, "invalid_limit"),
+    ],
+)
+def test_lot_trace_rejects_invalid_inputs_before_source(arguments, expected_code):
+    payload = call(build_server(_TraceForbiddenSource()), "synapse_lot_trace", arguments)
+    assert payload == {"error": expected_code, "detail": payload["detail"]}
+
+
+def test_product_360_tool_demo_and_validation():
+    server = build_server(DemoCatalog())
+    payload = call(server, "synapse_product_360", {"material_id": "000000000010012345",
+         "window_start": "2026-01-01", "window_end": "2026-04-01"})
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["material_id"] == "10012345"
+    assert payload["partial"] is False
+    assert payload["missing_sources"] == []
+    assert payload["findings"] == []
+    assert payload["window_start"]
+    assert payload["window_end"]
+    assert payload["warning"]
+
+    unknown = call(server, "synapse_product_360", {"material_id": "10000000"})
+    assert unknown["status"] == "no_matching_evidence"
+    assert unknown["partial"] is True
+    assert unknown["missing_sources"] == [
+        "master",
+        "oh08",
+        "pt_production",
+        "plan_compliance",
+    ]
+
+
+@pytest.mark.parametrize(
+    "arguments,expected_code",
+    [
+        ({"material_id": None}, "invalid_material_id"),
+        ({"material_id": 10012345}, "invalid_material_id"),
+        ({"material_id": "0000"}, "invalid_material_id"),
+        ({"material_id": "10012345", "window_start": "2026-01-01"}, "invalid_window"),
+    ],
+)
+def test_product_360_rejects_invalid_inputs_before_source(arguments, expected_code):
+    payload = call(build_server(_TraceForbiddenSource()), "synapse_product_360", arguments)
+    assert payload == {"error": expected_code, "detail": payload["detail"]}
+
+
+def test_s1_tools_unavailable_source_returns_source_unavailable_without_demo_fallback():
+    server = build_server(_UnavailableSource(), environ={})
+    payloads = [
+        call(server, "synapse_material_master", {"material_ids": "10012345"}),
+        call(server, "synapse_order_status", {"order_number": "40001234"}),
+        call(server, "synapse_lot_trace", {"lot": "LOT-2026-001"}),
+        call(server, "synapse_product_360", {"material_id": "10012345"}),
+    ]
+    for payload in payloads:
+        assert payload["status"] == "source_unavailable"
+        assert payload["error"] == "source_unavailable"
+        assert payload["demo"] is False
+
+
+def test_s1_tools_live_available_source_receives_canonical_arguments():
+    source = _TraceAvailableSource()
+    server = build_server(source, environ={SYNAPSE_LIVE_SQL_ENV: "1"})
+
+    master = call(
+        server,
+        "synapse_material_master",
+        {"material_ids": "000000000010012345"},
+    )
+    assert master["demo"] is False
+    assert ("fetch_material_master", {"material_ids": ("10012345",)}) in source.calls
+    assert (
+        "fetch_oh08_summary",
+        {
+            "material_ids": ("10012345",),
+            "window_start": master["window_start"],
+            "window_end": master["window_end"],
+        },
+    ) in source.calls
+
+    orders = call(
+        server,
+        "synapse_order_status",
+        {
+            "material_id": "000000000010012345",
+            "plant": "a060",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "include_plan_compliance": True,
+            "max_rows": 10,
+        },
+    )
+    assert orders["demo"] is False
+    assert (
+        "fetch_order_status",
+        {
+            "order_number": None,
+            "material_id": "10012345",
+            "plant": "A060",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "max_rows": 10,
+        },
+    ) in source.calls
+    assert (
+        "fetch_plan_compliance",
+        {
+            "order_number": None,
+            "material_id": "10012345",
+            "plant": "A060",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "max_rows": 10,
+        },
+    ) in source.calls
+
+    trace = call(
+        server,
+        "synapse_lot_trace",
+        {"lot": "LOT-2026-001", "include_harvest_f5": True, "max_rows": 5},
+    )
+    assert trace["demo"] is False
+    assert ("fetch_pt_lot_summary", {"lot": "LOT-2026-001", "max_rows": 5}) in source.calls
+    assert ("fetch_lot_accounting", {"lot": "LOT-2026-001", "max_rows": 5}) in source.calls
+    assert ("fetch_harvest_f5", {"lot": "LOT-2026-001", "max_rows": 5}) in source.calls
+
+    dossier = call(server, "synapse_product_360", {"material_id": "10012345"})
+    assert dossier["demo"] is False
+    assert any(
+        name == "fetch_pt_lot_summary"
+        and kwargs.get("material_id") == "10012345"
+        and kwargs.get("max_rows") == 50
+        for name, kwargs in source.calls
+    )
+    assert any(
+        name == "fetch_plan_compliance"
+        and kwargs.get("material_id") == "10012345"
+        and kwargs.get("max_rows") == 50
+        for name, kwargs in source.calls
+    )
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_error"),
+    [
+        (TimeoutError("SECRET-TIMEOUT-TEXT"), "source_timeout"),
+        (SourceUnavailable("SECRET-SOURCE-TEXT"), "source_unavailable"),
+        (CatalogUnavailable("SECRET-CATALOG-TEXT"), "source_error"),
+        (RuntimeError("SECRET-RUNTIME-TEXT"), "source_error"),
+    ],
+)
+def test_s1_tools_source_failures_are_classified_without_leaking_text(
+    exc, expected_error
+):
+    server = build_server(_RaisingSource(exc))
+    payloads = [
+        call(server, "synapse_material_master", {"material_ids": "10012345"}),
+        call(server, "synapse_order_status", {"order_number": "40001234"}),
+        call(server, "synapse_lot_trace", {"lot": "LOT-2026-001"}),
+        call(server, "synapse_product_360", {"material_id": "10012345"}),
+    ]
+    for payload in payloads:
+        assert payload["error"] == expected_error
+        encoded = json.dumps(payload)
+        assert "SECRET" not in encoded
+        assert "Traceback" not in encoded
+
+
+def test_product_window_before_source_and_default():
+    from datetime import date
+
+    result = call(build_server(_TraceForbiddenSource()), "synapse_product_360",
+                  dict(material_id="42", window_start="2026-01-01", window_end="2026-04-02"))
+    assert result["error"] == "invalid_window"
+    result = call(build_server(DemoCatalog()), "synapse_product_360", {"material_id": "42"})
+    assert (date.fromisoformat(result["window_end"]) - date.fromisoformat(result["window_start"])).days == 90
+
+
+def test_product_partial_despite_all_sources_present():
+    class Partial(_TraceAvailableSource):
+        def fetch_pt_lot_summary(self, **kwargs):
+            return super().fetch_pt_lot_summary(**kwargs)[0], True
+
+        def fetch_plan_compliance(self, **kwargs):
+            return super().fetch_plan_compliance(**kwargs)[0], True
+
+    server = build_server(Partial(), environ={SYNAPSE_LIVE_SQL_ENV: "1"})
+    result = call(server, "synapse_product_360", {"material_id": "42"})
+    assert not result["missing_sources"] and result["partial"] and result["truncated"]
+    for key in ("pt_production", "plan_compliance"):
+        assert result[key]["truncated"] and key + "_truncated" in result["findings"]
+    order = call(server, "synapse_order_status", {"material_id": "42"})
+    assert order["plan_truncated"] and order["compliance_pct"] is None

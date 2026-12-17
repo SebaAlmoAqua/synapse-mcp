@@ -1,6 +1,9 @@
 """Offline contract checks using scripted ODBC results."""
 
 import subprocess
+from datetime import date, datetime
+from decimal import Decimal
+from itertools import islice
 from types import SimpleNamespace
 
 import pytest
@@ -38,13 +41,17 @@ class Connection:
             assert sql == "SELECT @@SERVERNAME, DB_NAME()"
         self.calls.append((sql, args))
         answer = next(self.answers)
-        if isinstance(answer, Error):
+        if isinstance(answer, Exception):
             raise answer
         self.rows = iter(answer)
         return self
 
     def fetchone(self):
         return next(self.rows, None)
+
+    def fetchmany(self, size):
+        self.fetch_size = size
+        return list(islice(self.rows, size))
 
     def fetchall(self):
         return list(self.rows)
@@ -306,3 +313,130 @@ def test_normalized_filters_and_object_names():
     assert conn.calls[-1][1][:3] == ("BW", "VIEW", "Ab")
     assert catalog.list_columns(schema="bw", table="Order Details") is None
     assert catalog.get_view_definition(schema="bw", name="Order Details") is None
+
+
+WINDOW = dict(window_start="2026-01-01", window_end="2026-02-01")
+PADDED = "42".zfill(18)
+TRACE_CALLS = [
+    ("fetch_material_master", dict(material_ids=("42",))),
+    ("fetch_oh08_summary", dict(material_ids=("42",), **WINDOW)),
+    ("fetch_order_status", dict(material_id="42")),
+    ("fetch_plan_compliance", dict(material_id="42")),
+    ("fetch_pt_lot_summary", dict(lot="123")),
+    ("fetch_lot_accounting", dict(lot="123")),
+    ("fetch_harvest_f5", dict(lot="123")),
+]
+
+
+@pytest.mark.parametrize("method,kwargs", TRACE_CALLS)
+def test_trace_requires_opt_in(method, kwargs):
+    catalog = a.SynapseCatalog(environ={}, odbc=object(), token_loader=lambda: pytest.fail())
+    with pytest.raises(SourceUnavailable):
+        getattr(catalog, method)(**kwargs)
+
+
+@pytest.mark.parametrize("method,kwargs", [
+    ("fetch_material_master", dict(material_ids=())),
+    ("fetch_material_master", dict(material_ids=("42",) * 37)),
+    ("fetch_material_master", dict(material_ids=(True,))),
+    ("fetch_oh08_summary", dict(material_ids=("42",) * 37, **WINDOW)),
+    ("fetch_oh08_summary", dict(material_ids=("42",), window_start="2025-01-01",
+                                window_end="2026-01-03")),
+    ("fetch_order_status", {}),
+    ("fetch_order_status", dict(order_number="1%")),
+    ("fetch_order_status", dict(order_number="1", window_start="2026-01-01")),
+    ("fetch_plan_compliance", dict(plant="1000")),
+    ("fetch_plan_compliance", dict(window_start="2026-01-01", window_end="2026-04-02")),
+    ("fetch_pt_lot_summary", WINDOW),
+    ("fetch_pt_lot_summary", dict(material_id="42")),
+    ("fetch_pt_lot_summary", dict(lot="123", window_start="2026-02-30", window_end="2026-03-01")),
+    ("fetch_pt_lot_summary", dict(material_id="42", window_start="2026-01-01",
+                                 window_end="2026-07-01")),
+    ("fetch_lot_accounting", dict(lot=False)),
+    ("fetch_harvest_f5", dict(lot="1 OR 1=1")),
+] + [(name, dict(args, max_rows=value)) for name, args in TRACE_CALLS[2:]
+     for value in (False, 0, 101)])
+def test_trace_invalid_before_io(method, kwargs):
+    catalog, _ = source()
+    with pytest.raises(SynapseQueryError):
+        getattr(catalog, method)(**kwargs)
+
+
+def test_master_left_join_preserves_missing_and_caps_duplicates():
+    conn = Connection([("42", 42, datetime(2026, 1, 1)) + (None,) * 19,
+                       ("43",) + (None,) * 21])
+    catalog, _ = source(conn)
+    found, missing = catalog.fetch_material_master(material_ids=("42", "43"))
+    assert found.material_id == "42" and found.created_at == "2026-01-01T00:00:00"
+    assert missing.requested_material == "43" and missing.material_id is None
+    sql, params = conn.calls[-1]
+    assert "LEFT JOIN [IND].[consolidadoMaterialesXLS]" in sql and "ESCAPE" not in sql.upper()
+    assert "ROW_NUMBER() OVER (PARTITION BY r.material_id ORDER BY c.[fecha_creacion] DESC)" in " ".join(sql.split())
+    assert "WHERE rn <= 10" in sql
+    assert "ORDER BY TRY_CONVERT(bigint, r.material_id), rn" in sql
+    assert params == ("42", "43", 20) and conn.fetch_size == 20
+
+
+def test_oh08_grouped_padded_and_bounded():
+    conn = Connection([(PADDED, 2, date(2026, 1, 2)) + (None,) * 8])
+    catalog, _ = source(conn)
+    row, = catalog.fetch_oh08_summary(material_ids=("42",), **WINDOW)
+    assert row.movement_count == 2 and row.posting_date_min == "2026-01-02"
+    sql, params = conn.calls[-1]
+    assert "GROUP BY [Material]" in sql and "ESCAPE" not in sql.upper()
+    assert params == (3, *WINDOW.values(), PADDED, "42") and conn.fetch_size == 3
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("method,kwargs,view,params,row,metric", [
+    ("fetch_order_status", dict(material_id="42"), "vStatusOrdenesCO_OH14_V2",
+     ("42", PADDED), ("987",) + (None,) * 13 + (Decimal("1.25"), float("nan"),
+     Decimal("Infinity"), None, None, None), "budget"),
+    ("fetch_plan_compliance", dict(material_id="42"), "vCumplimientoPlanProd_OH11",
+     ("42", PADDED), ("987", "42") + (None,) * 8 + (Decimal("1.25"), None, None, None, 1), "plan_kg"),
+    ("fetch_pt_lot_summary", dict(material_id="42", **WINDOW), "vPT_Consolidado",
+     (42, *WINDOW.values()), ("123", "42") + (None,) * 16 + (Decimal("1.25"), None, 1), "total_label_weight"),
+    ("fetch_lot_accounting", dict(lot="123"), "vContabilizacionLotes",
+     ("123",), ("123",) + (None,) * 9 + (Decimal("1.25"), None), "kilos"),
+    ("fetch_harvest_f5", dict(lot="123"), "AquainSAP_BASE_MM_CONSOLIDADO",
+     ("123", "123"), (1, "123") + (None,) * 15 + (Decimal("1.25"), None, None), "pieces"),
+])
+def test_trace_lookahead(count, method, kwargs, view, params, row, metric):
+    conn = Connection([row] * count)
+    catalog, _ = source(conn)
+    records, truncated = getattr(catalog, method)(max_rows=1, **kwargs)
+    assert len(records) == 1 and truncated is (count == 2)
+    value = getattr(records[0], metric)
+    assert isinstance(value, float) and value == 1.25
+    sql, bound = conn.calls[-1]
+    assert view in sql and "TOP (?)" in sql and conn.fetch_size == 2
+    assert bound == (2, *params)
+    assert "USUARIO" not in sql.upper() and "ESCAPE" not in sql.upper()
+    if metric == "budget":
+        assert records[0].actual is records[0].committed is records[0].assigned is None
+    if metric in ("plan_kg", "total_label_weight"):
+        assert "GROUP BY" in sql and "SUM(" in sql and "COUNT(*)" in sql
+
+
+@pytest.mark.parametrize("error,expected", [(Error(SECRET), CatalogUnavailable),
+                                            (Error("HYT00 " + SECRET), TimeoutError),
+                                            (TimeoutError(SECRET), TimeoutError)])
+def test_trace_redaction(error, expected):
+    conn = Connection(error)
+    catalog, _ = source(conn)
+    with pytest.raises(expected) as caught:
+        catalog.fetch_order_status(**WINDOW)
+    assert SECRET not in str(caught.value) and conn.closed
+
+
+def test_trace_consistent_bound_identifiers():
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_order_status(order_number="ORD-1", plant="cl01")
+    assert conn.calls[-1][1] == (51, "ORD-1", "CL01")
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_pt_lot_summary(lot="L9020260225")
+    assert conn.calls[-1][1] == (51, "L9020260225")
+    with pytest.raises(SynapseQueryError):
+        catalog.fetch_material_master(material_ids=("0000",))
