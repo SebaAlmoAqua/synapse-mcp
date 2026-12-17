@@ -1,0 +1,228 @@
+"""Full JSON-RPC stdio test for the Synapse MCP demo server."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from mcp.types import LATEST_PROTOCOL_VERSION
+
+ROOT = Path(__file__).resolve().parent.parent
+REPLY_TIMEOUT = 20
+
+INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": LATEST_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "synapse-reader-tests", "version": "0"},
+    },
+}
+INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+LIST_TOOLS = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+STATUS = {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {"name": "synapse_catalog_status", "arguments": {}},
+}
+TABLES = {
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_tables",
+        "arguments": {
+            "schema": "BW",
+            "query": "Stock",
+            "table_type": "VIEW",
+            "page": 1,
+            "page_size": 1,
+        },
+    },
+}
+COLUMNS = {
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_columns",
+        "arguments": {
+            "schema": "BW",
+            "table": "ListaMateriales_OH08-1",
+            "page": 1,
+            "page_size": 2,
+        },
+    },
+}
+VIEW = {
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_view_definition",
+        "arguments": {
+            "schema": "BW",
+            "name": "vStock_PT_Acuicola_OH20",
+            "include_sql": False,
+        },
+    },
+}
+INVALID = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "tools/call",
+    "params": {"name": "synapse_tables", "arguments": {"schema": "dbo"}},
+}
+
+
+def _send(process, message):
+    process.stdin.write(json.dumps(message) + "\n")
+    process.stdin.flush()
+
+
+def _readline(process, timeout):
+    if timeout <= 0:
+        raise AssertionError("timed out waiting for server output")
+    result = []
+
+    def read():
+        try:
+            result.append(process.stdout.readline())
+        except (OSError, ValueError):
+            result.append("")
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout)
+    if reader.is_alive():
+        raise AssertionError(f"timed out after {timeout:.1f}s waiting for server output")
+    return result[0]
+
+
+def _reply(process, request_id, budget=25, timeout=REPLY_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    for _ in range(budget):
+        line = _readline(process, deadline - time.monotonic())
+        if not line:
+            raise AssertionError(f"server closed stdout before replying to {request_id}")
+        if not line.strip():
+            continue
+        message = json.loads(line)
+        if message.get("id") == request_id:
+            return message
+    raise AssertionError(f"no reply to {request_id} within {budget} lines")
+
+
+def _cleanup(process, timeout=2):
+    try:
+        process.stdin.close()
+    except (OSError, ValueError):
+        pass
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=timeout)
+    stderr = ""
+    try:
+        if process.stderr is not None:
+            stderr = process.stderr.read()
+    except (OSError, ValueError):
+        pass
+    for stream in (process.stdout, process.stderr):
+        try:
+            if stream is not None:
+                stream.close()
+        except (OSError, ValueError):
+            pass
+    return stderr
+
+
+def _payload(reply):
+    return json.loads(reply["result"]["content"][0]["text"])
+
+
+def test_stdio_demo_server_lists_and_calls_all_four_tools():
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
+    env.pop("SYNAPSE_LIVE_SQL", None)
+    env.pop("SYNAPSE_REVEAL_SQL", None)
+    env.pop("SYNAPSE_SERVER", None)
+    env.pop("SYNAPSE_DATABASE", None)
+    env.pop("SYNAPSE_ODBC_DRIVER", None)
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-m", "synapse_reader", "--demo"],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    try:
+        _send(process, INITIALIZE)
+        init = _reply(process, 1)
+        assert init["result"]["serverInfo"]["name"] == "synapse-reader"
+        _send(process, INITIALIZED)
+
+        _send(process, LIST_TOOLS)
+        tools = _reply(process, 2)["result"]["tools"]
+        assert {tool["name"] for tool in tools} == {
+            "synapse_catalog_status",
+            "synapse_tables",
+            "synapse_columns",
+            "synapse_view_definition",
+        }
+
+        fields = next(t for t in tools if t["name"] == "synapse_tables")["inputSchema"]["properties"]
+        assert fields["page"]["type"] == "integer"
+        assert fields["table_type"]["type"] == "string"
+        for key, page in enumerate(("1", 1.0, None), 8):
+            params = {**TABLES["params"], "arguments": {"page": page}}
+            _send(process, {**TABLES, "id": key, "params": params})
+            assert _payload(_reply(process, key))["error"] == "invalid_pagination"
+
+        _send(process, STATUS)
+        status = _payload(_reply(process, 3))
+        assert status["status"] == "ok"
+        assert status["mode"] == "demo"
+        assert status["demo"] is True
+        assert sum(item["count"] for item in status["schemas"]) == 8
+
+        _send(process, TABLES)
+        tables = _payload(_reply(process, 4))
+        assert tables["demo"] is True
+        assert tables["total"] == 1
+        assert tables["items"][0]["full_name"] == "BW.vStock_PT_Acuicola_OH20"
+        assert tables["has_more"] is False
+
+        _send(process, COLUMNS)
+        columns = _payload(_reply(process, 5))
+        assert columns["demo"] is True
+        assert columns["schema"] == "BW"
+        assert columns["table"] == "ListaMateriales_OH08-1"
+        assert columns["returned"] == 2
+        assert columns["has_more"] is True
+
+        _send(process, VIEW)
+        view = _payload(_reply(process, 6))
+        assert view["sql_detected"] is True
+        assert view["referenced_objects"] == ["BW.Stock_PT_Acuicola_OH20"]
+        assert "definition_sql" not in view
+        assert "FakeCommentTable" not in json.dumps(view)
+
+        _send(process, INVALID)
+        invalid = _payload(_reply(process, 7))
+        assert invalid["error"] == "invalid_schema"
+    finally:
+        stderr = _cleanup(process)
+        assert process.returncode == 0, stderr

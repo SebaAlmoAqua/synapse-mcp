@@ -1,0 +1,15 @@
+# S0 - Repository Bootstrap, Entra Adapter Seam & Catalog Tools | odd/tasks/s0-bootstrap-catalog.md
+Locator: odd/tasks/s0-bootstrap-catalog.md
+Goal: bootstrap the standalone read-only `synapse-mcp` repository (`synapse_reader`) with hexagonal contracts, Entra ID token-bound ODBC read-only adapter, deterministic `--demo` catalog, stdio MCP server exposing tools #1-#4 (`synapse_catalog_status`, `synapse_tables`, `synapse_columns`, `synapse_view_definition`), and strict edge-case TDD coverage.
+Scope: new local Git repo at `C:\Users\SEBASTIAN.ALMONACID\Desktop\Synapse MCP` on `main`. No live Synapse writes, no GitHub push or T3 Code MCP registration in S0.
+Methodology: TDD + Ponytail vertical slice. Implementers: DeepSeek V4.1 Flash (`opencode-go/deepseek-v4.1-flash`) + GPT-6.3 Astra medium (`codex/gpt-6.3-astra`). Dual verification: parent (`gemini-4-neon`) + adversarial co-verifier (`codex/gpt-6.3-astra` medium).
+
+- [x] M0 Repository bootstrap & shared hexagonal contract (`contracts.py`, `.gitignore`, `requirements.txt`, `AGENTS.md`).
+- [x] M1 Parallel TDD implementation (zero file overlap):
+  - Implementer A (`opencode-go/deepseek-v4.1-flash`): `synapse_reader/__init__.py`, `synapse_reader/__main__.py`, `synapse_reader/catalog.py`, `synapse_reader/demo.py`, `synapse_reader/server.py`, `README.md`, `tests/test_catalog.py`, `tests/test_server.py`, `tests/test_stdio.py` (RED -> GREEN `111 passed`).
+  - Implementer B (`codex/gpt-6.3-astra`, `reasoningEffort: "medium"`): `synapse_reader/adapter.py`, `tests/test_adapter.py` (RED -> GREEN `55 passed`; combined `166 passed`).
+- [x] M2 Dual verification & adversarial TDD hardening:
+  - Adversarial review by `codex/gpt-6.3-astra` (`medium`) identified 3 HIGH, 4 MEDIUM, 1 LOW findings: unsupported Synapse `LIKE ... ESCAPE` (replaced with parameterized `CHARINDEX(LOWER(?), LOWER(TABLE_NAME)) > 0`), double-quoted identifier apostrophe desync + 3-part/`APPLY` SQL tokenizer, internal hostname disclosure in status (replaced with safe logical alias `synapse-ondemand`/`demo-synapse`), validator drift between `catalog.py` and `adapter.py` (unified), MCP `_ToolInt` coercion bypass (`"1"`, `1.0`, `null`), race-safe `size + 1` pagination, and ASCII schema check (`ınd`).
+  - All 8 findings fixed via TDD (`codex/gpt-6.3-astra` medium): RED (`31 failed, 165 passed`) -> GREEN (`196 passed in 3.54s`), parent verified `196 passed in 8.65s`, hygiene scan clean.
+  - Authorized live read-only catalog smoke on `ondemand`: verified `synapse_catalog_status` (125 objects, `server_name="synapse-ondemand"`), `synapse_tables(BW, query="OH08")` via `CHARINDEX` (3 matches incl. hyphenated `ListaMateriales_OH08-1`), `synapse_columns(BW.ListaMateriales_OH08-1)` (`170` cols, `has_more=True`), and `synapse_view_definition(IND.vListaMateriales_OH08)` (graceful `sql_detected=False` because principal lacks `VIEW DEFINITION` on all 36 views — logged for S5 Knowledge Graph design).
+- [x] M3 Local Conventional Commit on `main` + Engram checkpoint.
