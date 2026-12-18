@@ -38,8 +38,9 @@ from .catalog import (
     LIVE_ALIAS, validate_object_name, validate_pagination, validate_query_fragment,
     validate_schema, validate_table_type,
 )
+from .kg_model import ObjectColumns
 from .contracts import (
-    MB51_VIEW_SCOPES, KEY_LABEL_MARKETS,
+    ALLOWED_SCHEMAS, MB51_VIEW_SCOPES, KEY_LABEL_MARKETS,
     DatasetFreshnessRecord, ShoplogixDowntimeRecord, SapPmOrderRecord,
     SapPmNotificationRecord, operational_logs_allowed,
     Mb51SummaryRecord, Mb51MovementRecord, PtStockRecord, RimStockRecord, EmittedLabelRecord,
@@ -463,6 +464,131 @@ class SynapseCatalog(CatalogSource):
             if row is None:
                 return None
             return ViewDefinition(schema, name, row[0], row[1] if row[0] == "VIEW" else None)
+
+    def fetch_catalog_graph_metadata(self):
+        """Read bounded structural catalog metadata with three fixed queries only."""
+        self._require_live()
+        max_objects = 2000
+        max_columns = 20000
+        max_views = 2000
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT TOP (2001) TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE "
+                "FROM INFORMATION_SCHEMA.TABLES WHERE " + _SCHEMA_FILTER +
+                " ORDER BY TABLE_SCHEMA, TABLE_NAME"
+            )
+            table_rows = cursor.fetchall()
+            if len(table_rows) > max_objects:
+                raise CatalogUnavailable(
+                    "synapse_catalog_too_large",
+                    "Synapse catalog metadata exceeds the graph build cap",
+                )
+            cursor.execute(
+                "SELECT TOP (20001) TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION, "
+                "COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, "
+                "NUMERIC_SCALE, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE " +
+                _SCHEMA_FILTER +
+                " ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+            )
+            column_rows = cursor.fetchall()
+            if len(column_rows) > max_columns:
+                raise CatalogUnavailable(
+                    "synapse_catalog_too_large",
+                    "Synapse catalog metadata exceeds the graph build cap",
+                )
+            cursor.execute(
+                "SELECT TOP (2001) t.TABLE_SCHEMA, t.TABLE_NAME, m.definition "
+                "FROM INFORMATION_SCHEMA.TABLES AS t "
+                "JOIN sys.schemas AS s ON s.name = t.TABLE_SCHEMA "
+                "JOIN sys.objects AS o ON o.schema_id = s.schema_id "
+                "AND o.name = t.TABLE_NAME "
+                "LEFT JOIN sys.sql_modules AS m ON m.object_id = o.object_id "
+                "WHERE " + _SCHEMA_FILTER.replace("TABLE_SCHEMA", "t.TABLE_SCHEMA") +
+                " AND t.TABLE_TYPE = 'VIEW' ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME"
+            )
+            view_rows = cursor.fetchall()
+            if len(view_rows) > max_views:
+                raise CatalogUnavailable(
+                    "synapse_catalog_too_large",
+                    "Synapse catalog metadata exceeds the graph build cap",
+                )
+
+        allowed = set(ALLOWED_SCHEMAS)
+        schema_order = {schema: index for index, schema in enumerate(ALLOWED_SCHEMAS)}
+        objects = []
+        object_lookup = {}
+        for row in table_rows:
+            schema = str(row[0]).upper()
+            if schema not in allowed:
+                continue
+            name = str(row[1])
+            obj = TableSummary(schema, name, str(row[2]).upper())
+            objects.append(obj)
+            object_lookup[(schema, name.casefold())] = obj
+        objects.sort(
+            key=lambda item: (
+                schema_order.get(item.schema, len(ALLOWED_SCHEMAS)),
+                item.name.casefold(),
+                item.name,
+            )
+        )
+
+        grouped = {}
+        for row in column_rows:
+            schema = str(row[0]).upper()
+            if schema not in allowed:
+                continue
+            key = (schema, str(row[1]).casefold())
+            if key not in object_lookup:
+                continue
+            position = int(row[2]) if row[2] is not None else 0
+            grouped.setdefault(key, []).append(
+                _column(
+                    position,
+                    str(row[3]),
+                    str(row[4]) if row[4] is not None else "",
+                    row[5],
+                    row[6],
+                    row[7],
+                    row[8],
+                )
+            )
+        object_columns = []
+        for obj in objects:
+            columns = grouped.get((obj.schema, obj.name.casefold()))
+            if columns:
+                columns.sort(key=lambda column: column.position)
+                object_columns.append(
+                    ObjectColumns(obj.schema, obj.name, tuple(columns))
+                )
+
+        definitions = {}
+        for row in view_rows:
+            schema = str(row[0]).upper()
+            if schema not in allowed:
+                continue
+            name = str(row[1])
+            key = (schema, name.casefold())
+            obj = object_lookup.get(key)
+            if obj is None or obj.table_type != "VIEW":
+                continue
+            sql_text = row[2] if isinstance(row[2], str) else None
+            definitions[key] = ViewDefinition(obj.schema, obj.name, "VIEW", sql_text)
+        for obj in objects:
+            if obj.table_type != "VIEW":
+                continue
+            key = (obj.schema, obj.name.casefold())
+            if key not in definitions:
+                definitions[key] = ViewDefinition(obj.schema, obj.name, "VIEW", None)
+        ordered_views = sorted(
+            definitions.values(),
+            key=lambda item: (
+                schema_order.get(item.schema, len(ALLOWED_SCHEMAS)),
+                item.name.casefold(),
+                item.name,
+            ),
+        )
+        return tuple(objects), tuple(object_columns), tuple(ordered_views)
 
     def _read_rows(self, sql, params, limit):
         with self._cursor() as cursor:

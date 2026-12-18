@@ -1,0 +1,363 @@
+"""Behavioral tests for the Windows-safe immutable Knowledge Graph store."""
+
+import json
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from synapse_reader import kg_model as model
+from synapse_reader import kg_sqlite as store
+from synapse_reader.contracts import GraphStoreError
+
+UNWRITABLE = "Knowledge graph store is unwritable"
+UNREADABLE = "Knowledge graph store is unreadable"
+
+
+def sample_graph():
+    nodes = (
+        model.GraphNode("schema:BW", "schema", "BW", None, "Synapse schema BW", (("object_count", "1"),)),
+        model.GraphNode(
+            "table:BW.Items", "table", "Items", "BW",
+            "BASE TABLE BW.Items with 1 columns",
+            (("object_type", "BASE TABLE"), ("column_count", "1"), ("columns_sample", "material_id")),
+        ),
+        model.GraphNode(
+            "domain_key:sap_material", "domain_key", "sap_material", None,
+            model.DOMAIN_KEYS["sap_material"],
+        ),
+    )
+    edges = (
+        model.GraphEdge("table:BW.Items", "schema:BW", "belongs_to_schema", "exact", ""),
+        model.GraphEdge(
+            "table:BW.Items", "domain_key:sap_material", "has_join_key", "exact",
+            "columns=material_id",
+        ),
+    )
+    meta = model.GraphSnapshotMeta(
+        schema_version=model.SCHEMA_VERSION,
+        graph_hash=model.canonical_graph_hash(nodes, edges),
+        built_at="2026-01-01T00:00:00+00:00",
+        source_mode="demo",
+        node_count=len(nodes),
+        edge_count=len(edges),
+        counts_by_node_kind={"schema": 1, "table": 1, "view": 0, "domain_key": 1, "incident_hint": 0},
+        counts_by_edge_kind={
+            "belongs_to_schema": 1, "view_over_object": 0,
+            "has_join_key": 1, "has_incident_hint": 0,
+        },
+    )
+    return nodes, edges, meta
+
+
+def write_sample(out_dir):
+    nodes, edges, meta = sample_graph()
+    sqlite_path, manifest_path = store.write_graph_snapshot(out_dir, nodes, edges, meta)
+    return nodes, edges, meta, sqlite_path, manifest_path
+
+
+def test_write_creates_generation_manifest_and_no_sidecars(tmp_path):
+    nodes, edges, meta, sqlite_path, manifest_path = write_sample(tmp_path / "data" / "graph")
+    assert sqlite_path.name == f"synapse-graph-v1-{meta.graph_hash[:16]}.sqlite"
+    assert manifest_path.name == "current.json" and manifest_path.parent == sqlite_path.parent
+    assert sorted(p.name for p in sqlite_path.parent.iterdir()) == ["current.json", sqlite_path.name]
+    manifest = json.loads(manifest_path.read_bytes().decode("utf-8"))
+    assert manifest == {
+        "schema_version": "1.0",
+        "db_file": sqlite_path.name,
+        "graph_hash": meta.graph_hash,
+        "built_at": meta.built_at,
+        "source_mode": meta.source_mode,
+        "node_count": meta.node_count,
+        "edge_count": meta.edge_count,
+    }
+    with closing(sqlite3.connect(sqlite_path)) as con:
+        assert con.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        for table in ("kg_meta", "kg_nodes", "kg_edges", "kg_nodes_fts"):
+            row = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = ?", (table,)
+            ).fetchone()
+            assert row is not None, table
+        for table in ("kg_meta", "kg_nodes", "kg_edges"):
+            with pytest.raises(sqlite3.OperationalError):
+                con.execute(f"SELECT rowid FROM {table} LIMIT 0")
+        assert con.execute("SELECT COUNT(*) FROM kg_nodes").fetchone()[0] == len(nodes)
+        assert con.execute("SELECT COUNT(*) FROM kg_edges").fetchone()[0] == len(edges)
+        hit = con.execute(
+            "SELECT node_id FROM kg_nodes_fts WHERE kg_nodes_fts MATCH 'Items'"
+        ).fetchall()
+        assert hit == [("table:BW.Items",)]
+        attrs = con.execute(
+            "SELECT attributes_json FROM kg_nodes WHERE node_id = 'table:BW.Items'"
+        ).fetchone()[0]
+        assert json.loads(attrs) == [
+            ["object_type", "BASE TABLE"], ["column_count", "1"], ["columns_sample", "material_id"],
+        ]
+        indexes = {row[0] for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        )}
+    assert {"kg_nodes_kind_name", "kg_nodes_schema_kind", "kg_edges_target_kind", "kg_edges_source_kind"} <= indexes
+
+
+def test_write_replaces_manifest_with_new_generation(tmp_path):
+    out = tmp_path / "graph"
+    nodes, edges, meta, first_sqlite, manifest_path = write_sample(out)
+    new_nodes = nodes + (model.GraphNode("schema:IND", "schema", "IND", None, "Synapse schema IND"),)
+    new_edges = edges
+    new_meta = model.GraphSnapshotMeta(
+        "1.0", model.canonical_graph_hash(new_nodes, new_edges),
+        "2026-01-02T00:00:00+00:00", "live", len(new_nodes), len(new_edges),
+        {"schema": 2, "table": 1, "view": 0, "domain_key": 1, "incident_hint": 0},
+        {"belongs_to_schema": 1, "view_over_object": 0, "has_join_key": 1, "has_incident_hint": 0},
+    )
+    second_sqlite, second_manifest = store.write_graph_snapshot(out, new_nodes, new_edges, new_meta)
+    assert second_sqlite != first_sqlite and first_sqlite.exists()
+    assert second_manifest == manifest_path
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["graph_hash"] == new_meta.graph_hash
+    assert sorted(p.name for p in out.iterdir()) == sorted(
+        ["current.json", first_sqlite.name, second_sqlite.name]
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "relative.sqlite",
+        ":memory:",
+        "file:graph.sqlite",
+        "\\\\server\\share\\graph.sqlite",
+        "//server/share/graph.sqlite",
+        "\\\\?\\C:\\graph.sqlite",
+        "\\\\.\\C:\\graph.sqlite",
+        "C:relative.sqlite",
+        "C:\\tmp\\graph.sqlite:stream",
+        "C:\\tmp\\graph?.sqlite",
+        "C:\\tmp\\graph#.sqlite",
+        "C:\\tmp\\..\\graph.sqlite",
+        "C:\\tmp\\graph\x00.sqlite",
+    ],
+)
+def test_write_rejects_unsafe_or_relative_out_dir(tmp_path, raw):
+    nodes, edges, meta = sample_graph()
+    with pytest.raises(GraphStoreError) as exc:
+        store.write_graph_snapshot(Path(raw), nodes, edges, meta)
+    assert exc.value.code == "source_error"
+    assert str(exc.value) == UNWRITABLE
+
+
+def test_write_rejects_unsafe_forms_before_filesystem_access(monkeypatch):
+    def guard(*args, **kwargs):
+        raise AssertionError("filesystem access on rejected path")
+
+    monkeypatch.setattr(os, "lstat", guard)
+    monkeypatch.setattr(Path, "lstat", guard)
+    monkeypatch.setattr(Path, "is_symlink", guard)
+    if hasattr(os.path, "isjunction"):
+        monkeypatch.setattr(os.path, "isjunction", guard)
+    nodes, edges, meta = sample_graph()
+    rejected = (
+        Path("relative.sqlite"),
+        Path("\\\\server\\share\\graph"),
+        Path("\\\\?\\C:\\graph"),
+        Path("C:relative"),
+        Path("C:\\tmp\\graph:stream"),
+        Path("C:\\tmp\\graph?x"),
+    )
+    for path in rejected:
+        with pytest.raises(GraphStoreError) as exc:
+            store.write_graph_snapshot(path, nodes, edges, meta)
+        assert str(exc.value) == UNWRITABLE
+
+
+@pytest.mark.parametrize("target", [True, False])
+def test_write_and_read_block_junctions(tmp_path, monkeypatch, target):
+    nodes, edges, meta = sample_graph()
+    out = tmp_path / "graph"
+    if target:
+        out.mkdir()
+    blocked = out if target else tmp_path
+    monkeypatch.setattr(os.path, "isjunction", lambda path: path == blocked, raising=False)
+    with pytest.raises(GraphStoreError) as exc:
+        store.write_graph_snapshot(out, nodes, edges, meta)
+    assert str(exc.value) == UNWRITABLE
+    assert not (out / "current.json").exists()
+
+
+def test_reader_blocks_symlinks_when_supported(tmp_path):
+    out = tmp_path / "graph"
+    _, _, _, sqlite_path, manifest_path = write_sample(out)
+    real = tmp_path / "real"
+    real.mkdir()
+    try:
+        linked = out / "linked.sqlite"
+        linked.symlink_to(sqlite_path)
+    except OSError as error:
+        pytest.skip(f"Cannot create symlinks: {error.errno}")
+    with pytest.raises(GraphStoreError) as exc:
+        store.resolve_graph_sqlite_path(linked)
+    assert str(exc.value) == UNREADABLE
+    assert not manifest_path.with_name("linked.json").exists()
+
+
+def test_write_cleans_temp_files_on_failure(tmp_path, monkeypatch):
+    out = tmp_path / "graph"
+    nodes, edges, meta = sample_graph()
+
+    def fail_connect(*args, **kwargs):
+        raise sqlite3.OperationalError("sensitive detail")
+
+    monkeypatch.setattr(store.sqlite3, "connect", fail_connect)
+    with pytest.raises(GraphStoreError) as exc:
+        store.write_graph_snapshot(out, nodes, edges, meta)
+    assert str(exc.value) == UNWRITABLE
+    assert "sensitive" not in str(exc.value)
+    assert list(out.iterdir()) == []
+
+
+def test_resolve_missing_returns_none_without_creating_files(tmp_path):
+    missing = tmp_path / "nested" / "graph.sqlite"
+    assert store.resolve_graph_sqlite_path(missing) is None
+    assert not missing.parent.exists()
+    assert store.resolve_graph_sqlite_path(tmp_path / "nested" / "current.json") is None
+    assert not (tmp_path / "nested").exists()
+
+
+def test_reader_opens_manifest_and_direct_sqlite_readonly(tmp_path):
+    out = tmp_path / "graph"
+    nodes, edges, meta, sqlite_path, manifest_path = write_sample(out)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    resolved = store.resolve_graph_sqlite_path(manifest_path)
+    assert resolved == (sqlite_path, manifest)
+    assert store.resolve_graph_sqlite_path(sqlite_path) == (sqlite_path, None)
+    before = {
+        p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in out.iterdir()
+    }
+    with store.open_graph_readonly(manifest_path) as opened:
+        assert opened is not None
+        con, path, opened_meta = opened
+        assert path == sqlite_path
+        assert opened_meta["schema_version"] == "1.0"
+        assert opened_meta["graph_hash"] == meta.graph_hash
+        rows = con.execute(
+            "SELECT node_id FROM kg_nodes ORDER BY node_id"
+        ).fetchall()
+        assert [row[0] for row in rows] == sorted(node.node_id for node in nodes)
+        with pytest.raises(sqlite3.OperationalError):
+            con.execute("DELETE FROM kg_nodes")
+    with store.open_graph_readonly(sqlite_path) as opened:
+        assert opened is not None
+        con, path, opened_meta = opened
+        assert path == sqlite_path
+        assert opened_meta["schema_version"] == "1.0"
+        assert opened_meta["graph_hash"] == meta.graph_hash
+    after = {
+        p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in out.iterdir()
+    }
+    assert before == after
+
+
+def test_reader_missing_manifest_yields_none(tmp_path):
+    out = tmp_path / "graph"
+    write_sample(out)
+    missing = out / "absent.sqlite"
+    with store.open_graph_readonly(missing) as opened:
+        assert opened is None
+    assert not missing.exists()
+
+
+def _rewrite_manifest(manifest_path, mutate):
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mutate(data)
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "db_file",
+    [
+        "../escape.sqlite", "sub/file.sqlite", "sub\\file.sqlite", "C:/file.sqlite",
+        "file.sqlite:ads", "file?.sqlite", "file#.sqlite", "..", "", "file.db",
+        "nonascii-\u00e9.sqlite", "file\x00.sqlite", ".hidden.sqlite", 123,
+    ],
+)
+def test_reader_rejects_unsafe_manifest_db_file(tmp_path, db_file):
+    out = tmp_path / "graph"
+    _, _, _, _, manifest_path = write_sample(out)
+    _rewrite_manifest(manifest_path, lambda data: data.__setitem__("db_file", db_file))
+    with pytest.raises(GraphStoreError) as exc:
+        store.resolve_graph_sqlite_path(manifest_path)
+    assert exc.value.code == "source_error"
+    assert str(exc.value) == UNREADABLE
+    assert str(out) not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda data: data.__setitem__("schema_version", "2.0"),
+        lambda data: data.__setitem__("graph_hash", "0" * 64),
+        lambda data: data.pop("db_file"),
+        lambda data: data.__setitem__("db_file", "missing.sqlite"),
+    ],
+)
+def test_reader_rejects_bad_manifest_or_hash_mismatch(tmp_path, mutate):
+    out = tmp_path / "graph"
+    _, _, _, _, manifest_path = write_sample(out)
+    _rewrite_manifest(manifest_path, mutate)
+    with pytest.raises(GraphStoreError) as exc:
+        with store.open_graph_readonly(manifest_path) as opened:
+            if opened is not None:
+                opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
+    assert str(exc.value) == UNREADABLE
+
+
+def test_reader_rejects_oversized_and_corrupt_manifest(tmp_path):
+    out = tmp_path / "graph"
+    _, _, _, sqlite_path, manifest_path = write_sample(out)
+    manifest_path.write_bytes(b"{" + b" " * (64 * 1024) + b"}")
+    with pytest.raises(GraphStoreError) as exc:
+        store.resolve_graph_sqlite_path(manifest_path)
+    assert str(exc.value) == UNREADABLE
+    manifest_path.write_bytes(b"not json")
+    with pytest.raises(GraphStoreError) as exc:
+        with store.open_graph_readonly(manifest_path) as opened:
+            if opened is not None:
+                opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
+    assert str(exc.value) == UNREADABLE
+
+
+@pytest.mark.parametrize("content", [b"", b"not a database"])
+def test_reader_rejects_corrupt_database_without_modifying(tmp_path, content):
+    target = tmp_path / "graph.sqlite"
+    target.write_bytes(content)
+    with pytest.raises(GraphStoreError) as exc:
+        with store.open_graph_readonly(target) as opened:
+            if opened is not None:
+                opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
+    assert str(exc.value) == UNREADABLE
+    assert target.read_bytes() == content
+
+
+def test_reader_verifies_required_tables_and_rejects_binary_text(tmp_path):
+    out = tmp_path / "graph"
+    _, _, _, sqlite_path, manifest_path = write_sample(out)
+    with closing(sqlite3.connect(sqlite_path)) as con, con:
+        con.execute(
+            "UPDATE kg_nodes SET name = X'00' WHERE node_id = 'table:BW.Items'"
+        )
+    with pytest.raises(GraphStoreError) as exc:
+        with store.open_graph_readonly(manifest_path) as opened:
+            if opened is not None:
+                opened[0].execute("SELECT name FROM kg_nodes").fetchall()
+    assert str(exc.value) == UNREADABLE
+
+    broken = tmp_path / "broken.sqlite"
+    with closing(sqlite3.connect(broken)) as con, con:
+        con.execute("CREATE TABLE kg_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")
+        con.execute("INSERT INTO kg_meta VALUES ('schema_version', '1.0')")
+    with pytest.raises(GraphStoreError) as exc:
+        with store.open_graph_readonly(broken) as opened:
+            if opened is not None:
+                opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
+    assert str(exc.value) == UNREADABLE

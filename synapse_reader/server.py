@@ -1,17 +1,20 @@
 """MCP stdio server exposing the read-only Synapse serverless catalog.
 
-Nineteen bounded tools with no arbitrary SQL execution: four catalog metadata
-tools, four S1 SAP material/order/lot/product evidence tools, four S2 MB51
-movement, PT stock, RIM stock, and emitted-label evidence tools, four S3
+Twenty-three bounded tools with no arbitrary SQL execution: four catalog
+metadata tools, four S1 SAP material/order/lot/product evidence tools, four S2
+MB51 movement, PT stock, RIM stock, and emitted-label evidence tools, four S3
 freshness, PT stock anomaly, emitted-label anomaly, and Shoplogix/SAP PM
-downtime diagnostics tools, the local static SQL contract analyzer, and two S4
+downtime diagnostics tools, the local static SQL contract analyzer, two S4
 structured incident-memory tools (search and append-only human-confirmed
-recording). Run with ``--demo`` for the deterministic synthetic catalog. Live
-reads require the separate SYNAPSE_LIVE_SQL opt-in enforced by the adapter;
-view SQL reveal additionally requires SYNAPSE_REVEAL_SQL, Shoplogix/SAP PM
-operational diagnostics additionally require SYNAPSE_OPERATIONAL_LOGS, and the
-local SQLite incident-memory store uses SYNAPSE_MEMORY_DB with writes gated by
-SYNAPSE_MEMORY_WRITE.
+recording), and four S5 Knowledge Graph tools (status, search, neighbors, and
+impact traversal). Run with ``--demo`` for the deterministic synthetic catalog
+and in-memory demo graph. Live reads require the separate SYNAPSE_LIVE_SQL
+opt-in enforced by the adapter; view SQL reveal additionally requires
+SYNAPSE_REVEAL_SQL, Shoplogix/SAP PM operational diagnostics additionally
+require SYNAPSE_OPERATIONAL_LOGS, the local SQLite incident-memory store uses
+SYNAPSE_MEMORY_DB with writes gated by SYNAPSE_MEMORY_WRITE, and Knowledge
+Graph tools use SYNAPSE_GRAPH_DB as a read-only SQLite snapshot or
+current.json pointer manifest.
 """
 
 from __future__ import annotations
@@ -43,6 +46,8 @@ from .contracts import (
     SYNAPSE_REVEAL_SQL_ENV,
     CatalogSource,
     CatalogUnavailable,
+    GraphStoreError,
+    GraphValidationError,
     MemoryStoreError,
     MemoryValidationError,
     SourceUnavailable,
@@ -81,6 +86,14 @@ from .inventory_labels import (
     validate_pt_stock_request,
     validate_rim_stock_request,
 )
+from .kg_model import graph_db_path
+from .kg_query import (
+    GRAPH_WARNING,
+    graph_neighbors,
+    graph_search,
+    graph_status,
+)
+from .kg_traversal import graph_impact
 from .master_trace import (
     DEFAULT_MATERIAL_WINDOW_DAYS,
     PRODUCT_360_MAX_DAYS,
@@ -1310,6 +1323,209 @@ def build_server(
             "record": record_payload,
             "warning": INCIDENT_MEMORY_WARNING,
         }
+
+    def graph_error(code: str, message: str, *, demo: bool) -> dict:
+        return {
+            "status": "error",
+            "error": {"code": code, "message": message},
+            "demo": demo,
+            "warning": GRAPH_WARNING,
+            "warnings": [GRAPH_WARNING],
+        }
+
+    def graph_response(payload: dict, *, demo: bool) -> dict:
+        result = dict(payload)
+        result["demo"] = demo
+        result["warning"] = GRAPH_WARNING
+        result["warnings"] = [GRAPH_WARNING]
+        return result
+
+    def graph_db_path_or_error() -> tuple[Any, dict | None]:
+        try:
+            return graph_db_path(environ), None
+        except GraphValidationError as exc:
+            return None, graph_error(exc.code, str(exc), demo=False)
+
+    @server.tool(
+        description=(
+            "Report the local Knowledge Graph snapshot status, mode, schema "
+            "version, graph hash, and node/edge kind counts without exposing "
+            "filesystem paths. Read-only; never creates store files."
+        )
+    )
+    def synapse_graph_status() -> dict:
+        demo = bool(source.is_demo)
+        if demo:
+            return graph_response(
+                graph_status(None, demo_mode=True), demo=True
+            )
+        db_path, error = graph_db_path_or_error()
+        if error is not None:
+            return error
+        try:
+            payload = graph_status(db_path, demo_mode=False)
+        except GraphValidationError as exc:
+            return graph_error(exc.code, str(exc), demo=False)
+        except GraphStoreError as exc:
+            return graph_error(exc.code, str(exc), demo=False)
+        except Exception:
+            return graph_error(
+                "source_error",
+                "Knowledge graph store is unreadable",
+                demo=False,
+            )
+        return graph_response(payload, demo=False)
+
+    @server.tool(
+        description=(
+            "Search the local Knowledge Graph snapshot for nodes by exact "
+            "node_id/name boost and safe FTS5/substring matching, with "
+            "optional kind and schema filters and bounded pagination."
+        )
+    )
+    def synapse_graph_search(
+        query: _ToolString,
+        kind: _OptionalString = None,
+        schema_name: _OptionalString = None,
+        max_rows: _ToolInt = 25,
+    ) -> dict:
+        demo = bool(source.is_demo)
+        try:
+            if demo:
+                payload = graph_search(
+                    None,
+                    query,
+                    kind=kind,
+                    schema_name=schema_name,
+                    max_rows=max_rows,
+                    demo_mode=True,
+                )
+            else:
+                db_path, error = graph_db_path_or_error()
+                if error is not None:
+                    return error
+                payload = graph_search(
+                    db_path,
+                    query,
+                    kind=kind,
+                    schema_name=schema_name,
+                    max_rows=max_rows,
+                    demo_mode=False,
+                )
+        except GraphValidationError as exc:
+            return graph_error(exc.code, str(exc), demo=demo)
+        except GraphStoreError as exc:
+            return graph_error(exc.code, str(exc), demo=demo)
+        except Exception:
+            return graph_error(
+                "source_error",
+                "Knowledge graph store is unreadable",
+                demo=demo,
+            )
+        return graph_response(payload, demo=demo)
+
+    @server.tool(
+        description=(
+            "List bounded one-hop neighbors of a Knowledge Graph node with "
+            "incoming, outgoing, or both directions, optional edge-kind "
+            "filter, deterministic ordering, and exact truncation reporting."
+        )
+    )
+    def synapse_graph_neighbors(
+        node_id: _ToolString,
+        direction: _ToolString = "both",
+        edge_kind: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        demo = bool(source.is_demo)
+        try:
+            if demo:
+                payload = graph_neighbors(
+                    None,
+                    node_id,
+                    direction=direction,
+                    edge_kind=edge_kind,
+                    max_rows=max_rows,
+                    demo_mode=True,
+                )
+            else:
+                db_path, error = graph_db_path_or_error()
+                if error is not None:
+                    return error
+                payload = graph_neighbors(
+                    db_path,
+                    node_id,
+                    direction=direction,
+                    edge_kind=edge_kind,
+                    max_rows=max_rows,
+                    demo_mode=False,
+                )
+        except GraphValidationError as exc:
+            return graph_error(exc.code, str(exc), demo=demo)
+        except GraphStoreError as exc:
+            return graph_error(exc.code, str(exc), demo=demo)
+        except Exception:
+            return graph_error(
+                "source_error",
+                "Knowledge graph store is unreadable",
+                demo=demo,
+            )
+        return graph_response(payload, demo=demo)
+
+    @server.tool(
+        description=(
+            "Run bounded, cycle-safe, hub-gated Knowledge Graph impact "
+            "traversal (reverse blast radius, forward lineage, both, or "
+            "shortest_path with target_node_id), enforcing strict max_nodes "
+            "limits and returning confirmed incident hints."
+        )
+    )
+    def synapse_graph_impact(
+        node_id: _ToolString,
+        mode: _ToolString = "reverse",
+        target_node_id: _OptionalString = None,
+        max_depth: _ToolInt = 3,
+        max_nodes: _ToolInt = 50,
+        include_hubs: _ToolBool = False,
+    ) -> dict:
+        demo = bool(source.is_demo)
+        try:
+            if demo:
+                payload = graph_impact(
+                    None,
+                    node_id,
+                    mode=mode,
+                    target_node_id=target_node_id,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                    include_hubs=include_hubs,
+                    demo_mode=True,
+                )
+            else:
+                db_path, error = graph_db_path_or_error()
+                if error is not None:
+                    return error
+                payload = graph_impact(
+                    db_path,
+                    node_id,
+                    mode=mode,
+                    target_node_id=target_node_id,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                    include_hubs=include_hubs,
+                    demo_mode=False,
+                )
+        except GraphValidationError as exc:
+            return graph_error(exc.code, str(exc), demo=demo)
+        except GraphStoreError as exc:
+            return graph_error(exc.code, str(exc), demo=demo)
+        except Exception:
+            return graph_error(
+                "source_error",
+                "Knowledge graph store is unreadable",
+                demo=demo,
+            )
+        return graph_response(payload, demo=demo)
 
     return server
 

@@ -18,6 +18,8 @@ SYNAPSE_REVEAL_SQL_ENV = "SYNAPSE_REVEAL_SQL"
 SYNAPSE_OPERATIONAL_LOGS_ENV = "SYNAPSE_OPERATIONAL_LOGS"
 SYNAPSE_MEMORY_DB_ENV = "SYNAPSE_MEMORY_DB"
 SYNAPSE_MEMORY_WRITE_ENV = "SYNAPSE_MEMORY_WRITE"
+SYNAPSE_GRAPH_DB_ENV = "SYNAPSE_GRAPH_DB"
+SYNAPSE_GRAPH_BUILD_ENV = "SYNAPSE_GRAPH_BUILD"
 SYNAPSE_SERVER_ENV = "SYNAPSE_SERVER"
 SYNAPSE_DATABASE_ENV = "SYNAPSE_DATABASE"
 SYNAPSE_ODBC_DRIVER_ENV = "SYNAPSE_ODBC_DRIVER"
@@ -119,6 +121,22 @@ class MemoryValidationError(ValueError):
 
 class MemoryStoreError(RuntimeError):
     """Redacted SQLite incident-memory store I/O or integrity failure."""
+
+    def __init__(self, code: str = "source_error", detail: str = "") -> None:
+        self.code = code
+        super().__init__(detail or code)
+
+
+class GraphValidationError(ValueError):
+    """Typed rejection for invalid Knowledge Graph request or path parameters."""
+
+    def __init__(self, code: str = "invalid_request", detail: str = "") -> None:
+        self.code = code
+        super().__init__(detail or code)
+
+
+class GraphStoreError(RuntimeError):
+    """Redacted SQLite Knowledge Graph store I/O, integrity, or build failure."""
 
     def __init__(self, code: str = "source_error", detail: str = "") -> None:
         self.code = code

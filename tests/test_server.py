@@ -1,4 +1,4 @@
-"""Behavioral tests for the Synapse MCP tool server."""
+﻿"""Behavioral tests for the Synapse MCP tool server."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import sys
 import pytest
 
 from synapse_reader.contracts import (
+    SYNAPSE_GRAPH_DB_ENV,
     SYNAPSE_LIVE_SQL_ENV,
     SYNAPSE_MEMORY_DB_ENV,
     SYNAPSE_MEMORY_WRITE_ENV,
@@ -61,6 +62,10 @@ EXPECTED_TOOLS = {
     "synapse_downtime_pm",
     "synapse_memory_search",
     "synapse_memory_record",
+    "synapse_graph_status",
+    "synapse_graph_search",
+    "synapse_graph_neighbors",
+    "synapse_graph_impact",
 }
 
 
@@ -242,10 +247,11 @@ class _RaisingSource:
         raise self.exc
 
 
-def test_lists_exactly_the_nineteen_tools():
+def test_lists_exactly_the_twenty_three_tools():
     server = build_server(DemoCatalog())
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
+    assert len(tools) == 23
     for tool in tools:
         assert tool.description and tool.description.strip()
         assert tool.input_schema["type"] == "object"
@@ -1195,10 +1201,10 @@ class _S2AvailableSource:
         )
 
 
-def test_tool_list_contains_nineteen_tools():
+def test_tool_list_contains_twenty_three_tools():
     tools = asyncio.run(build_server(DemoCatalog()).list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
-    assert len(tools) == 19
+    assert len(tools) == 23
 
 
 def test_mb51_tool_demo_summary_detail_hides_id_usuario_and_enforces_cost_guards():
@@ -2586,3 +2592,275 @@ def test_memory_server_roundtrip_against_real_sqlite(tmp_path):
     encoded = json.dumps(failed)
     assert "private" not in encoded
     assert "C:/private" not in encoded
+def _write_graph_snapshot(out_dir):
+    from synapse_reader import kg_model as model
+    from synapse_reader import kg_sqlite as sqlite_store
+
+    nodes = (
+        model.GraphNode(
+            "schema:BW", "schema", "BW", None, "Synapse schema BW",
+            (("object_count", "1"),),
+        ),
+        model.GraphNode(
+            "table:BW.Target", "table", "Target", "BW",
+            "BASE TABLE in schema BW: Target with 1 columns",
+            (("object_type", "BASE TABLE"), ("column_count", "1")),
+        ),
+        model.GraphNode(
+            "view:IND.Target", "view", "Target", "IND",
+            "VIEW in schema IND: Target with 1 columns",
+            (("object_type", "VIEW"), ("column_count", "1")),
+        ),
+        model.GraphNode(
+            "domain_key:sap_material", "domain_key", "sap_material", None,
+            model.DOMAIN_KEYS["sap_material"],
+        ),
+        model.GraphNode(
+            "incident_hint:case_demo", "incident_hint", "case_demo", None,
+            "Confirmed incident hint: rim_stock/rim_stock_lookup",
+            (("component", "rim_stock"),),
+        ),
+    )
+    edges = (
+        model.GraphEdge("table:BW.Target", "schema:BW", "belongs_to_schema", "exact", ""),
+        model.GraphEdge(
+            "table:BW.Target", "domain_key:sap_material", "has_join_key", "exact",
+            "columns=material_id",
+        ),
+        model.GraphEdge(
+            "view:IND.Target", "table:BW.Target", "view_over_object", "exact",
+            "sql_definition",
+        ),
+        model.GraphEdge(
+            "table:BW.Target", "incident_hint:case_demo", "has_incident_hint", "hint",
+            "evidence_ref=kg:table:BW.Target",
+        ),
+    )
+    meta = model.GraphSnapshotMeta(
+        schema_version=model.SCHEMA_VERSION,
+        graph_hash=model.canonical_graph_hash(nodes, edges),
+        built_at="2026-01-01T00:00:00+00:00",
+        source_mode="live",
+        node_count=len(nodes),
+        edge_count=len(edges),
+        counts_by_node_kind={
+            kind: sum(1 for node in nodes if node.kind == kind)
+            for kind in model.NODE_KINDS
+        },
+        counts_by_edge_kind={
+            kind: sum(1 for edge in edges if edge.kind == kind)
+            for kind in model.EDGE_KINDS
+        },
+    )
+    sqlite_path, manifest_path = sqlite_store.write_graph_snapshot(
+        out_dir, nodes, edges, meta
+    )
+    return sqlite_path, manifest_path, meta
+
+
+def test_graph_tools_demo_mode_return_snapshot_plus_search_neighbors_and_impact():
+    from synapse_reader.kg_query import GRAPH_WARNING
+
+    server = build_server(DemoCatalog(), environ={})
+    status = call(server, "synapse_graph_status", {})
+    assert status["status"] == "ok"
+    assert status["mode"] == "demo"
+    assert status["demo"] is True
+    assert status["source_mode"] == "demo"
+    assert status["node_count"] > 0
+    assert status["warnings"] == [GRAPH_WARNING]
+    assert status["warning"] == GRAPH_WARNING
+
+    search = call(server, "synapse_graph_search", {"query": "vMB51"})
+    assert search["status"] == "ok"
+    assert search["demo"] is True
+    assert search["items"]
+    assert search["items"][0]["node_id"] == "view:IND.vMB51"
+    assert search["warnings"]
+
+    neighbors = call(
+        server,
+        "synapse_graph_neighbors",
+        {"node_id": "table:BW.ListaMateriales_OH08-1", "direction": "out"},
+    )
+    assert neighbors["status"] == "ok"
+    assert neighbors["demo"] is True
+    assert neighbors["node"]["node_id"] == "table:BW.ListaMateriales_OH08-1"
+    assert neighbors["neighbors"]
+
+    impact = call(
+        server,
+        "synapse_graph_impact",
+        {
+            "node_id": "table:BW.ListaMateriales_OH08-1",
+            "mode": "reverse",
+            "max_depth": 2,
+        },
+    )
+    assert impact["status"] == "ok"
+    assert impact["demo"] is True
+    assert impact["warnings"]
+    node_ids = {node["node_id"] for node in impact["nodes"]}
+    assert "view:IND.vListaMateriales_OH08" in node_ids
+
+
+def test_graph_tools_live_not_configured_and_not_built(tmp_path):
+    unconfigured = build_server(_UnavailableSource(), environ={})
+    assert call(unconfigured, "synapse_graph_status", {})["status"] == "not_configured"
+    search = call(unconfigured, "synapse_graph_search", {"query": "Target"})
+    assert search["status"] == "not_configured"
+    assert search["demo"] is False
+    assert search["items"] == []
+    assert search["warnings"]
+    neighbors = call(
+        unconfigured,
+        "synapse_graph_neighbors",
+        {"node_id": "table:BW.Target"},
+    )
+    assert neighbors["status"] == "not_configured"
+    assert neighbors["neighbors"] == []
+    impact = call(
+        unconfigured,
+        "synapse_graph_impact",
+        {"node_id": "table:BW.Target"},
+    )
+    assert impact["status"] == "not_configured"
+    assert impact["nodes"] == []
+
+    missing = tmp_path / "missing.sqlite"
+    not_built = build_server(
+        _UnavailableSource(),
+        environ={SYNAPSE_GRAPH_DB_ENV: str(missing)},
+    )
+    status = call(not_built, "synapse_graph_status", {})
+    assert status["status"] == "not_built"
+    assert status["configured"] is True
+    assert status["built"] is False
+    assert status["demo"] is False
+    assert call(not_built, "synapse_graph_search", {"query": "Target"})["status"] == "not_built"
+    assert call(
+        not_built, "synapse_graph_neighbors", {"node_id": "table:BW.Target"}
+    )["status"] == "not_built"
+    assert call(
+        not_built, "synapse_graph_impact", {"node_id": "table:BW.Target"}
+    )["status"] == "not_built"
+    assert not missing.exists()
+
+
+def test_graph_tools_roundtrip_real_snapshot_via_manifest_and_sqlite(tmp_path):
+    out_dir = tmp_path / "graph-store"
+    sqlite_path, manifest_path, meta = _write_graph_snapshot(out_dir)
+    for configured in (manifest_path, sqlite_path):
+        server = build_server(
+            _UnavailableSource(),
+            environ={SYNAPSE_GRAPH_DB_ENV: str(configured)},
+        )
+        status = call(server, "synapse_graph_status", {})
+        assert status["status"] == "ok"
+        assert status["mode"] == "live"
+        assert status["configured"] is True
+        assert status["built"] is True
+        assert status["graph_hash"] == meta.graph_hash
+        assert status["demo"] is False
+        encoded = json.dumps(status)
+        assert str(out_dir) not in encoded
+        assert configured.name not in encoded
+
+        search = call(server, "synapse_graph_search", {"query": "Target"})
+        assert search["status"] == "ok"
+        assert search["demo"] is False
+        assert {item["node_id"] for item in search["items"]} == {
+            "table:BW.Target", "view:IND.Target",
+        }
+
+        neighbors = call(
+            server,
+            "synapse_graph_neighbors",
+            {"node_id": "table:BW.Target", "direction": "both"},
+        )
+        assert neighbors["status"] == "ok"
+        assert neighbors["node"]["node_id"] == "table:BW.Target"
+        assert neighbors["neighbors"]
+
+        impact = call(
+            server,
+            "synapse_graph_impact",
+            {"node_id": "table:BW.Target", "mode": "reverse", "max_depth": 1},
+        )
+        assert impact["status"] == "ok"
+        assert [hint["node_id"] for hint in impact["incident_hints"]] == [
+            "incident_hint:case_demo"
+        ]
+        ids = {node["node_id"] for node in impact["nodes"]}
+        assert "view:IND.Target" in ids
+
+
+@pytest.mark.parametrize(
+    "tool,arguments,code",
+    [
+        ("synapse_graph_search", {"query": ""}, "invalid_query"),
+        ("synapse_graph_search", {"query": "Target", "kind": "bad"}, "invalid_kind"),
+        ("synapse_graph_search", {"query": "Target", "schema_name": "dbo"}, "invalid_schema"),
+        ("synapse_graph_search", {"query": "Target", "max_rows": "5"}, "invalid_max_rows"),
+        ("synapse_graph_search", {"query": "Target", "max_rows": 1.0}, "invalid_max_rows"),
+        ("synapse_graph_search", {"query": "Target", "max_rows": True}, "invalid_max_rows"),
+        ("synapse_graph_search", {"query": "Target", "max_rows": None}, "invalid_max_rows"),
+        ("synapse_graph_neighbors", {"node_id": "table:BW.Target", "direction": "sideways"}, "invalid_direction"),
+        ("synapse_graph_neighbors", {"node_id": "table:BW.Target", "edge_kind": "bad"}, "invalid_edge_kind"),
+        ("synapse_graph_neighbors", {"node_id": "table:BW.Target", "max_rows": "1"}, "invalid_max_rows"),
+        ("synapse_graph_neighbors", {"node_id": ""}, "invalid_node_id"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "mode": "sideways"}, "invalid_mode"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "mode": "reverse", "target_node_id": "table:BW.Other"}, "invalid_target_node_id"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "mode": "shortest_path"}, "invalid_target_node_id"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "max_depth": True}, "invalid_max_depth"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "max_depth": 7}, "invalid_max_depth"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "max_depth": "3"}, "invalid_max_depth"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "max_nodes": "50"}, "invalid_max_nodes"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "max_nodes": 0}, "invalid_max_nodes"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "include_hubs": "true"}, "invalid_include_hubs"),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target", "include_hubs": 1}, "invalid_include_hubs"),
+    ],
+)
+def test_graph_tools_reject_invalid_arguments_with_typed_error_envelopes(tool, arguments, code):
+    payload = call(
+        build_server(_ForbiddenSource(), environ={}), tool, arguments
+    )
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == code
+    assert isinstance(payload["error"]["message"], str) and payload["error"]["message"]
+    assert payload["demo"] is False
+    assert payload["warnings"]
+
+
+def test_graph_tools_redact_invalid_path_and_corrupt_store_errors(tmp_path):
+    invalid_env = build_server(
+        _UnavailableSource(),
+        environ={SYNAPSE_GRAPH_DB_ENV: "relative.sqlite"},
+    )
+    payload = call(invalid_env, "synapse_graph_status", {})
+    assert payload["status"] == "error"
+    assert payload["error"]["code"] == "invalid_graph_path"
+    assert "relative.sqlite" not in json.dumps(payload)
+    assert payload["warnings"]
+
+    broken = tmp_path / "private-secret-dir" / "broken.sqlite"
+    broken.parent.mkdir()
+    broken.write_bytes(b"not a database")
+    corrupt_env = build_server(
+        _UnavailableSource(),
+        environ={SYNAPSE_GRAPH_DB_ENV: str(broken)},
+    )
+    for tool, arguments in (
+        ("synapse_graph_status", {}),
+        ("synapse_graph_search", {"query": "Target"}),
+        ("synapse_graph_neighbors", {"node_id": "table:BW.Target"}),
+        ("synapse_graph_impact", {"node_id": "table:BW.Target"}),
+    ):
+        failed = call(corrupt_env, tool, arguments)
+        assert failed["status"] == "error"
+        assert failed["error"]["code"] == "source_error"
+        assert failed["error"]["message"] == "Knowledge graph store is unreadable"
+        assert failed["warnings"]
+        encoded = json.dumps(failed)
+        assert "private-secret-dir" not in encoded
+        assert "broken.sqlite" not in encoded

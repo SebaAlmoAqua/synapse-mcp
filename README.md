@@ -1,7 +1,7 @@
 # Synapse Reader MCP (`synapse-mcp`)
 
 Read-only Azure Synapse Serverless SQL access exposed over MCP stdio. The
-server exposes nineteen bounded tools: four catalog metadata tools
+server exposes twenty-three bounded tools: four catalog metadata tools
 (`synapse_catalog_status`, `synapse_tables`, `synapse_columns`,
 `synapse_view_definition`) for the allowed schemas `BW`, `IND`, and `IND_GOLD`;
 four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
@@ -11,10 +11,13 @@ four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
 (`synapse_freshness_check`, `synapse_stock_anomalies`,
 `synapse_label_anomalies`, `synapse_downtime_pm`); the local static SQL
 contract analyzer (`synapse_contract_analyze`) with strict Serverless
-cost-guards; and two local S4 incident-memory tools (`synapse_memory_search`
+cost-guards; two local S4 incident-memory tools (`synapse_memory_search`
 and `synapse_memory_record`) backed by an append-only, human-confirmed SQLite
-precedent store. There is no arbitrary SQL execution endpoint and no
-user-identity or PII data access.
+precedent store; and four local S5 Knowledge Graph tools
+(`synapse_graph_status`, `synapse_graph_search`, `synapse_graph_neighbors`,
+`synapse_graph_impact`) over an immutable-generation SQLite structural snapshot.
+There is no arbitrary SQL execution endpoint and no user-identity or PII data
+access.
 
 ## Architecture
 
@@ -34,11 +37,13 @@ flowchart LR
     S --> I[Pure S2 inventory, labels<br/>and SQL guard<br/>inventory_labels.py]
     S --> G[Pure S3 diagnostics<br/>and anomaly views<br/>diagnostics.py]
     S --> M[Pure S4 incident-memory validation<br/>and demo store<br/>incident_memory.py]
+    S --> KG[Pure S5 Knowledge Graph queries<br/>and bounded traversal<br/>kg_query.py / kg_traversal.py]
     S --> P{{CatalogSource port<br/>contracts.py}}
     P --> D[DemoCatalog<br/>demo.py]
     P --> A[SynapseCatalog<br/>adapter.py]
     A -->|Entra ID token-bound ODBC<br/>ReadOnly intent| X[(Azure Synapse<br/>Serverless SQL)]
     M --> Q[(Append-only local SQLite<br/>incident memory<br/>incident_memory_sqlite.py)]
+    KG --> G[(Immutable SQLite<br/>Knowledge Graph snapshot<br/>kg_sqlite.py)]
 ```
 
 - `synapse_reader/contracts.py`: shared typed contracts, environment gate
@@ -59,12 +64,29 @@ flowchart LR
 - `synapse_reader/incident_memory_sqlite.py`: local Windows-safe, append-only
   SQLite incident-memory store with read-only search, atomic revision
   allocation, and integrity guards. Never connects to Synapse.
+- `synapse_reader/kg_model.py`: pure Knowledge Graph node/edge domain types,
+  canonical node IDs, deterministic graph hashing, and path-confined graph
+  helpers. No I/O.
+- `synapse_reader/kg_sqlite.py`: Windows-safe immutable-generation SQLite
+  Knowledge Graph writer and strictly read-only, path-confined reader. Never
+  creates files on read.
+- `synapse_reader/kg_build.py`: pure multi-signal graph builder (schemas,
+  catalog objects, view SQL/naming lineage, canonical join keys, confirmed S4
+  incident hints) and gated `kg_build` CLI.
+- `synapse_reader/kg_sql_loader.py`: catalog-only metadata loader for graph
+  builds; read-only and never queries business data.
+- `synapse_reader/kg_query.py`: pure read-only Knowledge Graph status, search,
+  and neighbor queries with a cached in-memory demo graph and safe FTS5 query
+  construction.
+- `synapse_reader/kg_traversal.py`: bounded, cycle-safe, hub-gated reverse
+  blast radius, forward lineage, and shortest-path traversal with confirmed
+  incident-hint attachment.
 - `synapse_reader/demo.py`: deterministic synthetic catalog and S1/S2/S3
   evidence fixtures for `--demo` and tests.
 - `synapse_reader/adapter.py`: live read-only ODBC adapter for Synapse
   Serverless SQL using an Entra ID access token and read-only connection
   intent.
-- `synapse_reader/server.py`: MCP stdio server exposing the nineteen tools.
+- `synapse_reader/server.py`: MCP stdio server exposing the twenty-three tools.
 
 ## Tools
 
@@ -169,7 +191,7 @@ finding `mixed_base_uom` is emitted. Findings also include
 ### `synapse_rim_stock(material_ids=None, plant=None, storage_location=None, calmonth=None, max_rows=50)`
 
 Reads bounded RIM stock rows. Requires `material_ids` or `plant`; accepts an
-optional `YYYYMM` `calmonth` (200001–210012) and up to 36 material IDs.
+optional `YYYYMM` `calmonth` (200001â€“210012) and up to 36 material IDs.
 Groups rows per material, suppresses blank-UOM rows from unit totals, and fails
 closed on mixed base units: when surviving rows for a material mix `base_uom`,
 `unit_conflict` is true, `base_uom`, `free_stock`, and `transit_stock` are
@@ -192,7 +214,7 @@ Reports bounded dataset marker freshness for known datasets (`vmb51`,
 `pt_stock`, `rim_stock`, `oh08`, `pt_consolidado`, `plan_compliance`,
 `shoplogix_paros`). Accepts one dataset name or a list of names, deduplicated
 in order, and an optional strict ISO `reference_date` (`YYYY-MM-DD`, default
-today). Date markers classify as `fresh` (<= 2 days), `stale_warning` (3–7
+today). Date markers classify as `fresh` (<= 2 days), `stale_warning` (3â€“7
 days), or `stale_critical` (> 7 days); `YYYYMM` calendar-month markers classify
 as `fresh` (<= 1 month), `stale_warning` (2 months), or `stale_critical`
 (>= 3 months). Future markers return `future_marker` with clamped age, and
@@ -250,9 +272,9 @@ fields (`Ernam`, `Aenam`, `Addr*`, `McName1`, `McStreet`, `NameList`,
 ### `synapse_memory_search(case_id=None, component=None, operation=None, error_code=None, include_history=False, max_rows=50)`
 
 Searches bounded prior incident-memory precedent. Structured filters are
-optional strict codes: `case_id` (`1–64` ASCII identifier characters, no `..`
+optional strict codes: `case_id` (`1â€“64` ASCII identifier characters, no `..`
 or `--`), and lowercase snake_case `component`, `operation`, and `error_code`
-(1–40 characters). `include_history=true` requires `case_id` and returns up to
+(1â€“40 characters). `include_history=true` requires `case_id` and returns up to
 the newest 200 revisions for that case in ascending order, reporting
 `truncated` when older revisions are omitted. `max_rows` is a strict
 integer from 1 to 200 with exact `truncated` reporting. `items` lists only
@@ -274,7 +296,7 @@ is `pending`, `confirmed`, or `rejected`. `pending` revisions must omit
 `cause_code`, `resolution_code`, and `decided_by`; `confirmed` and `rejected`
 revisions require valid structured `cause_code` and `resolution_code` plus
 `decided_by: "human"` (agent, AI, or automatic decisions are rejected).
-`evidence_ref` is a strict opaque reference (`1–128` ASCII characters, no
+`evidence_ref` is a strict opaque reference (`1â€“128` ASCII characters, no
 spaces, `..`, `--`, or URLs). Raw logs, free text, SQL, tokens, and PII are
 rejected by the strict validators. In `--demo` writes are refused with
 `status: "source_unavailable"`, `error: "demo_read_only"`, and `demo: true`.
@@ -296,6 +318,92 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 `missing_row_cap_or_group_by`, and `select_star_warning`. Returns
 `read_only_safe`, `serverless_safe`, and `findings`.
 
+### `synapse_graph_status()`
+
+Reports the local Knowledge Graph snapshot status: `mode` (`demo` or `live`),
+`schema_version`, `graph_hash`, `built_at`, `source_mode`, `node_count`,
+`edge_count`, and `counts_by_node_kind` / `counts_by_edge_kind`. In `--demo` it
+uses the in-memory deterministic graph and never touches the filesystem. In
+live mode, an unset `SYNAPSE_GRAPH_DB` returns `status: "not_configured"` with
+`configured: false`, `built: false`; a configured path that does not exist
+returns `status: "not_built"` with `configured: true`, `built: false` and never
+creates files; a valid snapshot returns `status: "ok"` with `configured: true`,
+`built: true`. Filesystem paths and OS error internals are never echoed in
+tool output. Every graph response includes the structural graph provenance
+warning in `warning` and `warnings`.
+
+### `synapse_graph_search(query, kind=None, schema_name=None, max_rows=25)`
+
+Searches graph nodes with exact `node_id` then exact `name` matches ranked
+first, followed by FTS5/substring matches and deterministic `node_id ASC`
+tie-breaking. `query` is a stripped non-empty text string without control
+characters (1â€“120 characters); `kind` is a node kind (`schema`, `table`,
+`view`, `domain_key`, `incident_hint`); `schema_name` is an allowed schema
+(`BW`, `IND`, `IND_GOLD`, case-insensitive canonicalization); `max_rows` is a
+strict integer from 1 to 200 with `max_rows + 1` lookahead `truncated`
+reporting. User input is tokenized and quoted before any FTS5 `MATCH` call so
+operators (`OR`, `NOT`, `NEAR`, `*`, quotes, parentheses, colons) cannot cause
+SQLite syntax errors or injection; punctuation-heavy or hyphenated queries such
+as `OH08-1` fall back cleanly to parameterized case-insensitive substring
+matching. Returns `status` (`ok`, `no_matching_evidence`, `not_configured`, or
+`not_built`), `items` with `node_id`, `kind`, `name`, `schema_name`, `summary`,
+and `attributes`, plus `truncated`.
+
+### `synapse_graph_neighbors(node_id, direction="both", edge_kind=None, max_rows=50)`
+
+Returns bounded one-hop incoming and outgoing edges with neighbor node
+metadata. `direction` is `in`, `out`, or `both`; optional `edge_kind` filters
+to `belongs_to_schema`, `view_over_object`, `has_join_key`, or
+`has_incident_hint`; `max_rows` is a strict integer from 1 to 200. Entries are
+deterministically sorted by `(direction, edge_kind, neighbor_node_id)` with
+`max_rows + 1` lookahead `truncated` reporting. A missing node returns
+`status: "not_found"` with `node: null` and an empty `neighbors` list.
+
+### `synapse_graph_impact(node_id, mode="reverse", target_node_id=None, max_depth=3, max_nodes=50, include_hubs=False)`
+
+Runs bounded, cycle-safe Knowledge Graph traversal. Edge orientation follows
+the builder: `view_over_object` is `view -> base_object`, `has_join_key` is
+`object -> domain_key`, `belongs_to_schema` is `object -> schema`, and
+`has_incident_hint` is `object/domain_key -> incident_hint`. Modes:
+`reverse` (blast radius, follows incoming edges from dependent sources),
+`forward` (upstream lineage, follows outgoing edges), `both`, and
+`shortest_path` (BFS with each step's direction recorded as `out` or `in`;
+requires `target_node_id`, which is rejected for every other mode; returns
+`status: "no_path"` when disconnected or blocked by hub gating).
+`max_depth` is a strict integer 1â€“6, `max_nodes` is a strict integer 1â€“200
+(the hard node cap also bounds edges; no dangling edges or nodes beyond the cap
+are returned, and hitting the cap sets `truncated: true`), and `include_hubs`
+is a strict boolean. Hub gating: with `include_hubs=false`, `schema` and
+`domain_key` nodes whose total degree is at least 10 are not expanded through
+(unless they are the start or target node); encountered gated hubs are listed
+in `skipped_hubs` as `{node_id, kind, name, degree}` and can be traversed by
+re-running with `include_hubs=true`. Any discovered node with linked
+`has_incident_hint` edges surfaces those confirmed S4 precedents in
+`incident_hints`.
+
+### Knowledge Graph build CLI
+
+Build an immutable local snapshot outside the repository (for example an
+operator-local directory):
+
+```powershell
+# Deterministic synthetic demo snapshot (no Azure/Synapse access)
+python -B -m synapse_reader.kg_build --demo --out-dir C:\data\synapse-graph
+
+# Live catalog snapshot: requires BOTH gates and read-only live SQL access
+$env:SYNAPSE_GRAPH_BUILD = "1"
+$env:SYNAPSE_LIVE_SQL = "1"
+python -B -m synapse_reader.kg_build --out-dir C:\data\synapse-graph
+```
+
+Each build writes one immutable `synapse-graph-v1-<hash>.sqlite` generation
+and atomically replaces `current.json`, a small pointer manifest containing
+`schema_version`, `db_file`, `graph_hash`, `built_at`, `source_mode`,
+`node_count`, and `edge_count`. Point `SYNAPSE_GRAPH_DB` at either the
+`current.json` manifest or a `.sqlite` generation file. Reads open the store
+with SQLite `mode=ro&immutable=1`, never create files, reject unsafe/relative/
+UNC/symlink/junction paths, and never return raw OS paths.
+
 ## Environment variables
 
 | Variable | Purpose | Default |
@@ -305,6 +413,8 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 | `SYNAPSE_OPERATIONAL_LOGS` | Additional opt-in gate for Shoplogix and SAP PM operational-log reads (`synapse_downtime_pm`). Requires `SYNAPSE_LIVE_SQL=1` as well. | unset (disabled) |
 | `SYNAPSE_MEMORY_DB` | Absolute filesystem path to the local append-only SQLite incident-memory store. Relative paths, `:memory:`, `file:` URIs, control characters, `..` traversal, UNC or device namespace paths, drive-relative paths, alternate data streams, and `?`/`#` characters are rejected. | unset (disabled) |
 | `SYNAPSE_MEMORY_WRITE` | Opt-in gate for incident-memory writes (`synapse_memory_record`; requires the literal `1`). Search stays read-only and never needs it. | unset (disabled) |
+| `SYNAPSE_GRAPH_DB` | Absolute filesystem path to the local S5 Knowledge Graph snapshot: either an immutable generation `.sqlite` file or a `current.json` pointer manifest. Relative paths, `:memory:`, `file:` URIs, control characters, `..` traversal, UNC or device namespace paths, drive-relative paths, alternate data streams, and `?`/`#` characters are rejected. Reads are strictly read-only and never create files. | unset (disabled) |
+| `SYNAPSE_GRAPH_BUILD` | Opt-in gate for live Knowledge Graph builds via `python -B -m synapse_reader.kg_build` (requires the literal `1` in addition to `SYNAPSE_LIVE_SQL=1`). Demo builds do not need either live gate. | unset (disabled) |
 | `SYNAPSE_SERVER` | Synapse Serverless SQL server name. | Built-in endpoint (not exposed) |
 | `SYNAPSE_DATABASE` | Synapse database name. | `ondemand` |
 | `SYNAPSE_ODBC_DRIVER` | ODBC driver name for the Entra ID token-bound connection. | auto-detected |
@@ -329,7 +439,7 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
   `material_id`), emitted-label anomalies (`plant`, `material_id`, `lot`, or
   `work_order`), and downtime/PM diagnostics (explicit window of at most 31
   days); at most 36 material IDs; half-open windows capped at 90/366/31 days
-  depending on the tool; `max_rows` bounded to 1–100 with `TOP (max_rows + 1)`
+  depending on the tool; `max_rows` bounded to 1â€“100 with `TOP (max_rows + 1)`
   truncation; and SQL-side grouping for OH08 and plan compliance in the live
   adapter.
 - Fail-closed unit aggregation: PT and RIM responses suppress cross-UOM sums
@@ -353,9 +463,31 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
   `source_unavailable` with `demo: false` and never falls back to demo data.
   Store I/O or integrity failures return a redacted `source_error` without
   leaking filesystem paths.
+- Knowledge Graph reads are local and read-only: `SYNAPSE_GRAPH_DB` accepts
+  only a validated absolute `.sqlite` generation or `current.json` pointer
+  manifest, reads never create files, and responses never expose filesystem
+  paths. Graph traversal is bounded (`max_depth` 1â€“6, strict `max_nodes` cap,
+  cycle-safe visited set), hub-gated by default for high-degree `schema` and
+  `domain_key` nodes, and reports `skipped_hubs` and `truncated` honestly.
+  Graph provenance warnings make clear that structural edges reflect catalog
+  metadata, naming conventions, and confirmed precedents rather than live row
+  verification.
 - Authentication uses a short-lived Entra ID access token passed to ODBC via
   `ODBC_SQL_COPT_SS_ACCESS_TOKEN` with `Encrypt=yes;TrustServerCertificate=no;ApplicationIntent=ReadOnly`.
   Tokens are never persisted or logged.
+- The Knowledge Graph is a local read-only derived structural snapshot:
+  `--demo` uses a cached in-memory graph and never writes files; live tools
+  open `SYNAPSE_GRAPH_DB` read-only and never create store files. Graph search
+  never passes raw caller text to FTS5 `MATCH`; it quotes literal tokens and
+  uses parameterized substring fallback. Traversal is bounded by strict
+  `max_depth`/`max_nodes` caps (with deterministic truncation and no dangling
+  edges), cycle-safe via a visited set, and hub-gated so `schema` and
+  `domain_key` nodes of degree 10 or higher are not expanded through unless
+  `include_hubs=true` or they are the start/target node. Graph store I/O,
+  integrity, or configuration failures return redacted error envelopes without
+  leaking filesystem paths. Structural graph edges reflect catalog metadata,
+  naming conventions, and confirmed precedents rather than live row
+  verification, and are surfaced with that provenance warning.
 
 ## Run
 
@@ -374,6 +506,8 @@ Serve the live catalog (requires `SYNAPSE_LIVE_SQL=1` for catalog reads):
 $env:SYNAPSE_LIVE_SQL = "1"
 # Optional: enable Shoplogix/SAP PM diagnostics for synapse_downtime_pm
 $env:SYNAPSE_OPERATIONAL_LOGS = "1"
+# Optional: point S5 Knowledge Graph tools at a built immutable snapshot
+# $env:SYNAPSE_GRAPH_DB = "C:\data\synapse-graph\current.json"
 python -B -m synapse_reader
 ```
 

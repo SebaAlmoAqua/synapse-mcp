@@ -327,15 +327,35 @@ MEMORY_RECORD = {
         },
     },
 }
+GRAPH_STATUS = {
+    "jsonrpc": "2.0",
+    "id": 25,
+    "method": "tools/call",
+    "params": {"name": "synapse_graph_status", "arguments": {}},
+}
+GRAPH_IMPACT = {
+    "jsonrpc": "2.0",
+    "id": 26,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_graph_impact",
+        "arguments": {
+            "node_id": "table:BW.ListaMateriales_OH08-1",
+            "mode": "reverse",
+        },
+    },
+}
 
 
-def test_stdio_demo_server_lists_and_calls_all_nineteen_tools():
+def test_stdio_demo_server_lists_and_calls_all_twenty_three_tools():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("SYNAPSE_LIVE_SQL", None)
     env.pop("SYNAPSE_OPERATIONAL_LOGS", None)
     env.pop("SYNAPSE_REVEAL_SQL", None)
     env.pop("SYNAPSE_MEMORY_DB", None)
     env.pop("SYNAPSE_MEMORY_WRITE", None)
+    env.pop("SYNAPSE_GRAPH_DB", None)
+    env.pop("SYNAPSE_GRAPH_BUILD", None)
     env.pop("SYNAPSE_SERVER", None)
     env.pop("SYNAPSE_DATABASE", None)
     env.pop("SYNAPSE_ODBC_DRIVER", None)
@@ -378,8 +398,12 @@ def test_stdio_demo_server_lists_and_calls_all_nineteen_tools():
             "synapse_downtime_pm",
             "synapse_memory_search",
             "synapse_memory_record",
+            "synapse_graph_status",
+            "synapse_graph_search",
+            "synapse_graph_neighbors",
+            "synapse_graph_impact",
         }
-        assert len(tools) == 19
+        assert len(tools) == 23
 
         fields = next(t for t in tools if t["name"] == "synapse_tables")["inputSchema"]["properties"]
         assert fields["page"]["type"] == "integer"
@@ -561,6 +585,22 @@ def test_stdio_demo_server_lists_and_calls_all_nineteen_tools():
         assert memory_record["status"] == "source_unavailable"
         assert memory_record["error"] == "demo_read_only"
         assert memory_record["demo"] is True
+
+        _send(process, GRAPH_STATUS)
+        graph_status = _payload(_reply(process, 25))
+        assert graph_status["status"] == "ok"
+        assert graph_status["mode"] == "demo"
+        assert graph_status["demo"] is True
+        assert graph_status["warning"]
+
+        _send(process, GRAPH_IMPACT)
+        graph_impact = _payload(_reply(process, 26))
+        assert graph_impact["status"] == "ok"
+        assert graph_impact["demo"] is True
+        assert graph_impact["warning"]
+        assert "view:IND.vListaMateriales_OH08" in {
+            node["node_id"] for node in graph_impact["nodes"]
+        }
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr
