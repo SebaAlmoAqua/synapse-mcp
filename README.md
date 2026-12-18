@@ -315,8 +315,17 @@ separators), compute SQL length and SHA-256 with optional `expected_sha256`
 drift detection (`sha256_drift`), extract referenced objects, and report
 Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 (`id_usuario`, `Nombre_Usuario`, `Usuario`), `missing_where_clause`,
-`missing_row_cap_or_group_by`, and `select_star_warning`. Returns
-`read_only_safe`, `serverless_safe`, and `findings`.
+`missing_row_cap_or_group_by`, and `select_star_warning`. Tokenization fails
+closed: an unterminated block comment, quoted literal, or quoted identifier
+adds `unterminated_sql_token` and forces `read_only_safe` and
+`serverless_safe` to `false`. Bracketed or quoted keywords such as `[Delete]`
+remain identifiers and are not treated as write keywords. `output_columns`
+lists ordered unique safe output column names resolved from the top-level
+`SELECT` projection (outer query after `WITH` CTEs, or first branch of a
+`UNION`), covering plain/qualified columns and explicit, implicit, or
+assignment aliases; wildcards (`*`, `alias.*`), unresolvable expressions,
+non-`SELECT` input, and malformed SQL are omitted so names are never invented.
+Returns `read_only_safe`, `serverless_safe`, `output_columns`, and `findings`.
 
 ### `synapse_graph_status()`
 

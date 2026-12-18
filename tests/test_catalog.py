@@ -8,7 +8,11 @@ import json
 import pytest
 
 from synapse_reader.catalog import (
+    SqlTokenizationError,
+    _sql_tokens,
+    extract_select_columns,
     extract_sql_references,
+    sql_sha256,
     format_catalog_status,
     format_columns_page,
     format_tables_page,
@@ -618,6 +622,70 @@ def test_lexical_references(sql, expected):
 def test_ascii_only_filters():
     assert _error_code(validate_schema, "\u0131nd") == "invalid_schema"
     assert _error_code(validate_table_type, "v\u0131ew") == "invalid_table_type"
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT 'unterminated",
+    'SELECT "unterminated',
+    "SELECT [unterminated",
+    "SELECT /* unterminated",
+    "SELECT /* outer /* inner */ still open",
+])
+def test_sql_tokens_raise_on_unterminated_constructs(sql):
+    with pytest.raises(SqlTokenizationError):
+        list(_sql_tokens(sql))
+
+
+def test_extract_sql_references_survives_quoted_and_bracketed_unterminated_tail():
+    assert extract_sql_references(
+        "SELECT * FROM BW.Real WHERE note = 'unterminated"
+    ) == ["BW.Real"]
+    assert extract_sql_references(
+        "SELECT * FROM BW.Real WHERE note = [unterminated"
+    ) == ["BW.Real"]
+    assert extract_sql_references(
+        'SELECT * FROM BW.Real WHERE note = "unterminated'
+    ) == ["BW.Real"]
+
+
+def test_sql_sha256_matches_utf8_lowercase_hex():
+    sql = "SELECT 'ñ' AS [alias]"
+    digest = sql_sha256(sql)
+    assert digest == hashlib.sha256(sql.encode("utf-8")).hexdigest()
+    assert digest == digest.lower()
+
+
+@pytest.mark.parametrize("sql,expected", [
+    (
+        "SELECT TOP (10) material_id, m.lot AS lote, COUNT(*) cajas, "
+        "SUM(m.kg) AS [Peso Real] FROM IND.vMB51 m WHERE m.material_id = '1'",
+        ["material_id", "lote", "cajas", "Peso Real"],
+    ),
+    ("SELECT material_id, lot lote FROM IND.vMB51", ["material_id", "lote"]),
+    ("SELECT cajas = COUNT(*) FROM IND.vMB51", ["cajas"]),
+    ("SELECT DISTINCT TOP 5 material_id FROM IND.vMB51", ["material_id"]),
+    ("SELECT * FROM IND.vMB51", []),
+    ("SELECT t.*, material_id FROM IND.vMB51 t", ["material_id"]),
+    ("SELECT COUNT(*), a + b FROM IND.vMB51", []),
+    ("SELECT COUNT(*), material_id FROM IND.vMB51", ["material_id"]),
+    ("SELECT 1 AS uno, 'texto' AS etiqueta", ["uno", "etiqueta"]),
+    ("SELECT 1, 'x'", []),
+    (
+        "WITH q (n) AS (SELECT 1) "
+        "SELECT n, n + 1 AS siguiente FROM q",
+        ["n", "siguiente"],
+    ),
+    ("SELECT a FROM IND.t UNION ALL SELECT b FROM IND.u", ["a"]),
+    ("SELECT a, A, b FROM IND.t", ["a", "b"]),
+    ("SELECT [Delete], [Update] AS [Select] FROM IND.t", ["Delete", "Select"]),
+    ("SELECT 1 AS [Peso Real] FROM IND.t", ["Peso Real"]),
+    ("SELECT 1 AS [x;y] FROM IND.t", []),
+    ("SELECT 'unterminated", []),
+    ("", []),
+    ("DELETE FROM IND.t", []),
+])
+def test_extract_select_columns(sql, expected):
+    assert extract_select_columns(sql) == expected
 
 
 @pytest.mark.parametrize("enabled", [True, False])

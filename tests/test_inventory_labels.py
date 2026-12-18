@@ -830,6 +830,64 @@ def test_rim_conflicts_are_local_to_plant_and_month():
     }
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT TOP (5) material_id FROM IND.vMB51 WHERE note = 'unterminated",
+    'SELECT TOP (5) "material_id FROM IND.vMB51 WHERE material_id = \'1\'',
+    "SELECT TOP (5) [material_id FROM IND.vMB51 WHERE material_id = '1'",
+    "SELECT TOP (5) material_id FROM IND.vMB51 WHERE material_id = '1' /* unterminated",
+    "SELECT TOP (5) material_id FROM IND.vMB51 WHERE material_id = '1' /* outer /* inner */",
+])
+def test_analyze_sql_contract_fails_closed_on_unterminated_tokens(sql):
+    payload = analyze_sql_contract(sql)
+    assert payload["read_only_safe"] is False
+    assert payload["serverless_safe"] is False
+    assert "unterminated_sql_token" in payload["findings"]
+    assert payload["output_columns"] == []
+
+
+def test_analyze_sql_contract_bracketed_keywords_are_identifiers():
+    sql = (
+        "SELECT TOP (5) [Delete], [Update], [SELECT], [Insert] "
+        "FROM IND.vMB51 WHERE material_id = '1'"
+    )
+    payload = analyze_sql_contract(sql)
+    assert payload["read_only_safe"] is True
+    assert payload["serverless_safe"] is True
+    assert "forbidden_write_or_exec_statement" not in payload["findings"]
+    assert payload["output_columns"] == ["Delete", "Update", "SELECT", "Insert"]
+
+
+def test_analyze_sql_contract_reports_output_columns():
+    sql = (
+        "SELECT TOP (5) m.material_id, m.lot AS lote, COUNT(*) cajas, "
+        "SUM(m.kg) AS [Peso Real] FROM IND.vMB51 m "
+        "WHERE m.material_id = '1' GROUP BY m.material_id, m.lot"
+    )
+    payload = analyze_sql_contract(sql)
+    assert payload["output_columns"] == ["material_id", "lote", "cajas", "Peso Real"]
+
+
+def test_analyze_sql_contract_output_columns_omits_wildcards_and_unknowns():
+    star = analyze_sql_contract(
+        "SELECT * FROM IND.vMB51 WHERE material_id = '1'"
+    )
+    assert star["output_columns"] == []
+    mixed = analyze_sql_contract(
+        "SELECT t.*, material_id FROM IND.vMB51 t WHERE material_id = '1'"
+    )
+    assert mixed["output_columns"] == ["material_id"]
+    expr = analyze_sql_contract(
+        "SELECT COUNT(*), a + b FROM IND.vMB51 WHERE material_id = '1'"
+    )
+    assert expr["output_columns"] == []
+
+
+def test_analyze_sql_contract_uses_shared_sha256_helper():
+    from synapse_reader.catalog import sql_sha256
+
+    assert analyze_sql_contract(GOOD_SQL)["sql_sha256"] == sql_sha256(GOOD_SQL)
+
+
 @pytest.mark.parametrize("sql", ["SELECT 1 SELECT 2", "SELECT 1 WITH q AS (SELECT 2) SELECT 3",
                                  "SELECT 1; x", "SELECT 1;;"])
 def test_statement_boundaries(sql):

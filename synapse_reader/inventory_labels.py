@@ -5,14 +5,19 @@ Zero database, network, subprocess, or filesystem I/O lives here.
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Any
 
-from .catalog import _sql_tokens, extract_sql_references
+from .catalog import (
+    SqlTokenizationError,
+    _sql_tokens,
+    extract_select_columns,
+    extract_sql_references,
+    sql_sha256,
+)
 from .contracts import (
     ALLOWED_SCHEMAS,
     MB51_DETAIL_MAX_DAYS,
@@ -813,9 +818,17 @@ def analyze_sql_contract(
             )
         expected = expected_sha256.lower()
 
-    tokens = list(_sql_tokens(sql_text))
+    tokens = []
+    malformed_tokens = False
+    try:
+        for token in _sql_tokens(sql_text):
+            tokens.append(token)
+    except SqlTokenizationError:
+        malformed_tokens = True
     words = [value.upper() for kind, value in tokens if kind == "word"]
     findings: list[str] = []
+    if malformed_tokens:
+        findings.append("unterminated_sql_token")
 
     levels = _sql_levels(tokens)
     multiple_statements = _multiple_statements(tokens, levels[0])
@@ -837,7 +850,10 @@ def analyze_sql_contract(
     if not starts_read_only and not forbidden:
         findings.append("not_read_only_select")
     read_only_safe = (
-        not multiple_statements and not forbidden and starts_read_only
+        not malformed_tokens
+        and not multiple_statements
+        and not forbidden
+        and starts_read_only
     )
 
     has_like = any(word == "LIKE" for word in words)
@@ -864,7 +880,7 @@ def analyze_sql_contract(
     if any(_projection_star(level) for level in levels):
         findings.append("select_star_warning")
 
-    sha256 = hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
+    sha256 = sql_sha256(sql_text)
     sha256_matches: bool | None = None
     if expected is not None:
         sha256_matches = sha256 == expected
@@ -885,6 +901,7 @@ def analyze_sql_contract(
         "sql_sha256": sha256,
         "sha256_matches": sha256_matches,
         "referenced_objects": extract_sql_references(sql_text),
+        "output_columns": extract_select_columns(sql_text),
         "findings": findings,
         "warning": SQL_CONTRACT_WARNING,
     }
