@@ -250,22 +250,43 @@ def _inventory_filters(material_column, request, fields):
     return " AND ".join(filters), params
 
 
+_MB51_SCOPE_COLUMNS = {
+    "all": (True, True),          # (has_purchase_order, has_order_and_reservation)
+    "consumptions": (False, True),
+    "receipts": (True, False),
+    "transfers": (False, False),
+}
+
+
 def _mb51_source(scope, start, end, mode, material, lot, plant, storage, movement,
                  order, reservation, max_rows):
     request = validate_mb51_request(scope, mode, start, end, material, lot, plant,
                                     storage, movement, order, reservation, max_rows)
-    where, params = _inventory_filters("[id_material]", request, (
+    scope_key = request["view_scope"]
+    _has_po, has_order_res = _MB51_SCOPE_COLUMNS[scope_key]
+    if not has_order_res and (
+        request["order_number"] is not None or request["reservation_id"] is not None
+    ):
+        raise SynapseQueryError(
+            "unsupported_scope_filter",
+            f"view_scope '{scope_key}' does not expose order_number or reservation_id columns",
+        )
+    fields = [
         ("[id_lote]", "lot"),
         ("[id_centro]", "plant"),
         ("[id_almacen]", "storage_location"),
         ("[id_clase_movimiento]", "movement_type"),
-        ("[id_orden_fabricacion]", "order_number"),
-        ("[id_reserva]", "reservation_id"),
-    ))
-    source = f"""FROM {MB51_VIEW_SCOPES[request["view_scope"]]}
+    ]
+    if has_order_res:
+        fields.extend((
+            ("[id_orden_fabricacion]", "order_number"),
+            ("[id_reserva]", "reservation_id"),
+        ))
+    where, params = _inventory_filters("[id_material]", request, tuple(fields))
+    source = f"""FROM {MB51_VIEW_SCOPES[scope_key]}
         WHERE [fecha_contabilizacion] >= CAST(? AS date)
           AND [fecha_contabilizacion] < CAST(? AS date) AND {where}"""
-    return source, (request["window_start"], request["window_end"], *params)
+    return scope_key, source, (request["window_start"], request["window_end"], *params)
 
 
 _AFFIRMATIVE_MARKET_FLAGS = {
@@ -291,7 +312,7 @@ _FRESHNESS = {
     "pt_stock": ("BW.vStock_PT_Acuicola_OH20", "date",
                  "SELECT MAX([Fecha_Snapshot]) FROM [BW].[vStock_PT_Acuicola_OH20]"),
     "rim_stock": ("BW.vInformeStockRIM_OH13", "calmonth",
-                  "SELECT MAX([CALMONTH]) FROM [BW].[vInformeStockRIM_OH13]"),
+                  "SELECT MAX([Año_natural/Mes]) FROM [BW].[vInformeStockRIM_OH13]"),
     "oh08": ("IND.vListaMateriales_OH08", "date",
              "SELECT MAX([Fecha_de_contabilización]) FROM [IND].[vListaMateriales_OH08]"),
     "pt_consolidado": ("IND.vPT_Consolidado", "date",
@@ -300,6 +321,12 @@ _FRESHNESS = {
                         "SELECT MAX([Fecha_de_contabilización]) FROM [BW].[vCumplimientoPlanProd_OH11]"),
     "shoplogix_paros": ("IND_GOLD.SHOPLOGIX_FACT_PAROS", "date",
                         "SELECT MAX(TRY_CONVERT(date, [fecha])) FROM [IND_GOLD].[SHOPLOGIX_FACT_PAROS]"),
+}
+_FRESHNESS_FALLBACKS = {
+    "vmb51": (
+        "IND.vMB51Consumos",
+        "SELECT MAX([fecha_contabilizacion]) FROM [IND].[vMB51Consumos]",
+    ),
 }
 
 
@@ -757,7 +784,7 @@ class SynapseCatalog(CatalogSource):
                            order_number=None, reservation_id=None, max_rows=50
                            ) -> tuple[tuple[Mb51SummaryRecord, ...], bool]:
         self._require_live()
-        source, params = _mb51_source(
+        _scope_key, source, params = _mb51_source(
             view_scope, window_start, window_end, "summary", material_id,
             lot, plant, storage_location, movement_type, order_number, reservation_id, max_rows)
         sql = f"""
@@ -777,14 +804,19 @@ class SynapseCatalog(CatalogSource):
                           order_number=None, reservation_id=None, max_rows=50
                           ) -> tuple[tuple[Mb51MovementRecord, ...], bool]:
         self._require_live()
-        source, params = _mb51_source(
+        scope_key, source, params = _mb51_source(
             view_scope, window_start, window_end, "detail", material_id,
             lot, plant, storage_location, movement_type, order_number, reservation_id, max_rows)
+        has_po, has_order_res = _MB51_SCOPE_COLUMNS[scope_key]
+        po_col = "[id_pedido_compras]" if has_po else "CAST(NULL AS varchar(50))"
+        order_col = "[id_orden_fabricacion]" if has_order_res else "CAST(NULL AS varchar(50))"
+        res_col = "[id_reserva]" if has_order_res else "CAST(NULL AS varchar(50))"
+        res_pos_col = "[posicion_reserva]" if has_order_res else "CAST(NULL AS varchar(50))"
         sql = f"""
             SELECT TOP (?) [id_documento_material], [posicion_documento_material],
                 [ejercicio_documento_material], [id_clase_movimiento], [id_material],
                 [descripcion_material], [id_centro], [id_almacen], [id_lote], [id_entrega],
-                [id_pedido_compras], [id_orden_fabricacion], [id_reserva], [posicion_reserva],
+                {po_col}, {order_col}, {res_col}, {res_pos_col},
                 [fecha_contabilizacion], [fecha_documento], [hora_entrada], [cantidad_base],
                 [unidad_medida_base], [cantidad_entrada], [unidad_medida_entrada],
                 [importe_moneda_local], [moneda], [referencia_documento]
@@ -857,32 +889,32 @@ class SynapseCatalog(CatalogSource):
         ids = request["material_ids"]
         if ids:
             markers = ", ".join("?" for _ in ids)
-            filters.append("TRY_CONVERT(bigint, LTRIM(RTRIM(CAST(s.[/BIC/ZMATERIAL] "
+            filters.append("TRY_CONVERT(bigint, LTRIM(RTRIM(CAST(s.[Material] "
                            f"AS varchar(50))))) IN ({markers})")
             params.extend(int(value) for value in ids)
         if plant is not None:
-            filters.append("s.[PLANT] = ?")
+            filters.append("s.[Centro] = ?")
             params.append(request["plant"])
         if storage_location is not None:
-            filters.append("s.[STOR_LOC] = ?")
+            filters.append("s.[Almacén] = ?")
             params.append(request["storage_location"])
         cte = join = ""
         if calmonth is None:
             cte = """WITH latest_month AS (
-                SELECT [PLANT], MAX([CALMONTH]) AS max_calmonth
-                FROM [BW].[vInformeStockRIM_OH13] GROUP BY [PLANT])"""
-            join = """JOIN latest_month AS lm ON s.[PLANT] = lm.[PLANT]
-                AND s.[CALMONTH] = lm.max_calmonth"""
+                SELECT [Centro], MAX([Año_natural/Mes]) AS max_calmonth
+                FROM [BW].[vInformeStockRIM_OH13] GROUP BY [Centro])"""
+            join = """JOIN latest_month AS lm ON s.[Centro] = lm.[Centro]
+                AND s.[Año_natural/Mes] = lm.max_calmonth"""
         else:
-            filters.append("s.[CALMONTH] = ?")
+            filters.append("s.[Año_natural/Mes] = ?")
             params.append(request["calmonth"])
         sql = f"""
             {cte}
-            SELECT TOP (?) s.[PLANT], s.[CALMONTH], s.[STOR_LOC], s.[/BIC/ZMATERIAL],
-                s.[ZMATERIAL_T], s.[BASE_UOM], s.[STOCK_LIBRE], s.[STOCK_TRANSITO]
+            SELECT TOP (?) s.[Centro], s.[Año_natural/Mes], s.[Almacén], s.[Material],
+                s.[Material_T], s.[UM_base], s.[Stock_Libre], s.[Stock_en_Tránsito]
             FROM [BW].[vInformeStockRIM_OH13] AS s {join}
             WHERE {' AND '.join(filters)}
-            ORDER BY s.[PLANT], s.[/BIC/ZMATERIAL], s.[STOR_LOC], s.[BASE_UOM]
+            ORDER BY s.[Centro], s.[Material], s.[Almacén], s.[UM_base]
         """
         return self._trace_page(sql, params, max_rows, RimStockRecord, (6, 7))
 
@@ -952,11 +984,31 @@ class SynapseCatalog(CatalogSource):
                 "source_unavailable", "Dataset shoplogix_paros requires SYNAPSE_OPERATIONAL_LOGS opt-in"
             )
         records = []
+        db = self._odbc
+        if db is None:
+            try:
+                import pyodbc as db
+            except ImportError:
+                db = None
+        odbc_error = getattr(db, "Error", None)
         with self._cursor() as cursor:
             for key in datasets:
                 name, kind, sql = _FRESHNESS[key]
-                cursor.execute(sql)
-                marker = cursor.fetchone()[0]
+                try:
+                    cursor.execute(sql)
+                    marker = cursor.fetchone()[0]
+                except Exception as error:
+                    fallback = _FRESHNESS_FALLBACKS.get(key)
+                    if (
+                        fallback is None
+                        or odbc_error is None
+                        or not isinstance(error, odbc_error)
+                        or _is_timeout(error)
+                    ):
+                        raise
+                    name, fallback_sql = fallback
+                    cursor.execute(fallback_sql)
+                    marker = cursor.fetchone()[0]
                 records.append(DatasetFreshnessRecord(key, name, _text(marker), kind, marker is not None))
         return tuple(records)
 

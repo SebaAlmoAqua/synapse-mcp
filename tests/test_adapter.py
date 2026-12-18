@@ -481,23 +481,38 @@ def test_inventory_invalid_before_io(method, kwargs):
     assert not driver.calls
 
 
-@pytest.mark.parametrize("scope,view", [
-    ("all", "vMB51"), ("consumptions", "vMB51Consumos"),
-    ("receipts", "vMB51Ingresos"), ("transfers", "vMB51Traspasos"),
+@pytest.mark.parametrize("scope,view,has_order_res", [
+    ("all", "vMB51", True), ("consumptions", "vMB51Consumos", True),
+    ("receipts", "vMB51Ingresos", False), ("transfers", "vMB51Traspasos", False),
 ])
 @pytest.mark.parametrize("method", ["fetch_mb51_summary", "fetch_mb51_detail"])
-def test_mb51_scope_and_exact_filters(scope, view, method):
+def test_mb51_scope_and_exact_filters(scope, view, has_order_res, method):
     conn = Connection([])
     catalog, _ = source(conn)
+    extra = dict(order_number="123", reservation_id="456") if has_order_res else {}
     getattr(catalog, method)(view_scope=scope, **WINDOW, lot="L1", plant="cl01",
-                             storage_location="A1", movement_type="101",
-                             order_number="123", reservation_id="456")
+                             storage_location="A1", movement_type="101", **extra)
     sql, bound = conn.calls[-1]
     assert f"FROM [IND].[{view}]" in sql
     assert "USUARIO" not in sql.upper() and "ESCAPE" not in sql.upper()
     assert "[fecha_contabilizacion] < CAST(? AS date)" in sql
-    assert bound == (51, *WINDOW.values(), "L1", "CL01", "A1", "101", "123", "456")
+    expected_tail = ("123", "456") if has_order_res else ()
+    assert bound == (51, *WINDOW.values(), "L1", "CL01", "A1", "101", *expected_tail)
     assert ("GROUP BY" in sql) == (method == "fetch_mb51_summary")
+    if method == "fetch_mb51_detail":
+        assert ("[id_pedido_compras]" in sql) == (scope in ("all", "receipts"))
+        assert ("[id_orden_fabricacion]" in sql) == has_order_res
+        assert ("[id_reserva]" in sql) == has_order_res
+
+
+@pytest.mark.parametrize("scope", ["receipts", "transfers"])
+@pytest.mark.parametrize("extra", [{"order_number": "123"}, {"reservation_id": "456"}])
+def test_mb51_rejects_unsupported_scope_filters(scope, extra):
+    catalog, driver = source()
+    with pytest.raises(SynapseQueryError) as exc:
+        catalog.fetch_mb51_detail(view_scope=scope, **WINDOW, material_id="42", **extra)
+    assert exc.value.code == "unsupported_scope_filter"
+    assert not driver.calls
 
 
 @pytest.mark.parametrize("count", [1, 2])
@@ -540,7 +555,8 @@ def test_inventory_pages(count, method, kwargs, view, params, row, metric):
         assert "MAX(x.[Fecha_Snapshot])" in sql
         assert record.snapshot_date == "2026-01-01T00:00:00"
     elif metric == "free_stock":
-        assert "GROUP BY [PLANT]" in sql and "s.[CALMONTH] = lm.max_calmonth" in sql
+        assert "GROUP BY [Centro]" in sql and "s.[Año_natural/Mes] = lm.max_calmonth" in sql
+        assert "s.[Material]" in sql and "s.[UM_base]" in sql and "s.[Stock_en_Tránsito]" in sql
         assert record.transit_stock is None
     elif metric == "base_quantity":
         assert record.entry_quantity == 0.0 and record.local_amount is None
@@ -728,3 +744,20 @@ def test_adapter_diagnostic_validation(method, args, code):
 def test_adapter_canonical_freshness():
     records = source(Connection([(None,)]))[0].fetch_dataset_freshness(datasets=("VMB51", "vmb51"))
     assert [record.dataset for record in records] == ["vmb51"]
+
+
+def test_freshness_vmb51_falls_back_to_vmb51_consumos_on_storage_acl_error():
+    conn = Connection(Error("13807 cannot list directory"), [(date(2026, 12, 18),)])
+    records = source(conn)[0].fetch_dataset_freshness(datasets=("vmb51",))
+    assert len(records) == 1
+    assert records[0].dataset == "vmb51"
+    assert records[0].source_object == "IND.vMB51Consumos"
+    assert records[0].latest_marker == "2026-12-18"
+    assert records[0].row_present is True
+
+
+def test_freshness_rim_stock_uses_live_spanish_calmonth_column():
+    conn = Connection([("202612",)])
+    records = source(conn)[0].fetch_dataset_freshness(datasets=("rim_stock",))
+    assert records[0].latest_marker == "202612"
+    assert "[Año_natural/Mes]" in conn.calls[-1][0]
