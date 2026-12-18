@@ -2979,9 +2979,17 @@ def _write_graph_snapshot(out_dir):
             "evidence_ref=kg:table:BW.Target",
         ),
     )
+    fields = (
+        model.ObjectField(
+            "table:BW.Target", "FechaProcesoLote", "catalog_column", ""
+        ),
+        model.ObjectField(
+            "view:IND.Target", "CódigoPlanta", "sql_select", ""
+        ),
+    )
     meta = model.GraphSnapshotMeta(
         schema_version=model.SCHEMA_VERSION,
-        graph_hash=model.canonical_graph_hash(nodes, edges),
+        graph_hash=model.canonical_graph_hash(nodes, edges, fields),
         built_at="2026-01-01T00:00:00+00:00",
         source_mode="live",
         node_count=len(nodes),
@@ -2996,7 +3004,7 @@ def _write_graph_snapshot(out_dir):
         },
     )
     sqlite_path, manifest_path = sqlite_store.write_graph_snapshot(
-        out_dir, nodes, edges, meta
+        out_dir, nodes, edges, meta, fields=fields
     )
     return sqlite_path, manifest_path, meta
 
@@ -3011,6 +3019,7 @@ def test_graph_tools_demo_mode_return_snapshot_plus_search_neighbors_and_impact(
     assert status["demo"] is True
     assert status["source_mode"] == "demo"
     assert status["node_count"] > 0
+    assert status["field_count"] > 0
     assert status["warnings"] == [GRAPH_WARNING]
     assert status["warning"] == GRAPH_WARNING
 
@@ -3019,7 +3028,22 @@ def test_graph_tools_demo_mode_return_snapshot_plus_search_neighbors_and_impact(
     assert search["demo"] is True
     assert search["items"]
     assert search["items"][0]["node_id"] == "view:IND.vMB51"
+    assert search["items"][0]["matched_fields"] == []
     assert search["warnings"]
+
+    field_search = call(
+        server, "synapse_graph_search", {"query": "fecha proceso lote"}
+    )
+    assert field_search["status"] == "ok"
+    assert field_search["demo"] is True
+    view_hit = next(
+        item for item in field_search["items"]
+        if item["node_id"] == "view:IND.vZPR_CONSULTA_ETIQ_N"
+    )
+    assert {
+        "name": "FechaProcesoLote",
+        "source": "catalog_column",
+    } in view_hit["matched_fields"]
 
     neighbors = call(
         server,
@@ -3104,6 +3128,7 @@ def test_graph_tools_roundtrip_real_snapshot_via_manifest_and_sqlite(tmp_path):
         assert status["configured"] is True
         assert status["built"] is True
         assert status["graph_hash"] == meta.graph_hash
+        assert status["field_count"] == 2
         assert status["demo"] is False
         encoded = json.dumps(status)
         assert str(out_dir) not in encoded
@@ -3115,6 +3140,22 @@ def test_graph_tools_roundtrip_real_snapshot_via_manifest_and_sqlite(tmp_path):
         assert {item["node_id"] for item in search["items"]} == {
             "table:BW.Target", "view:IND.Target",
         }
+        field_search = call(
+            server, "synapse_graph_search", {"query": "fecha proceso lote"}
+        )
+        assert field_search["status"] == "ok"
+        target_hit = field_search["items"][0]
+        assert target_hit["node_id"] == "table:BW.Target"
+        assert target_hit["matched_fields"] == [
+            {"name": "FechaProcesoLote", "source": "catalog_column"}
+        ]
+        accented = call(
+            server, "synapse_graph_search", {"query": "codigo planta"}
+        )
+        assert accented["status"] == "ok"
+        assert accented["items"][0]["matched_fields"] == [
+            {"name": "CódigoPlanta", "source": "sql_select"}
+        ]
 
         neighbors = call(
             server,

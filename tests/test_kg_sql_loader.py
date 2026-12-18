@@ -99,6 +99,10 @@ def test_loader_from_demo_catalog():
     assert definitions[("IND", "vMB51")].definition_sql is not None
     assert definitions[("IND", "vMB51")].table_type == "VIEW"
     assert all(item.table_type == "VIEW" for item in inputs.view_definitions)
+    assert any(
+        field.node_id == "view:IND.vZPR_CONSULTA_ETIQ_N"
+        for field in kg_build.build_object_fields(inputs)
+    )
     nodes, edges, _ = kg_build.build_graph(inputs, built_at="2026-01-01T00:00:00+00:00")
     node_ids = {node.node_id for node in nodes}
     assert "view:IND.vMB51" in node_ids

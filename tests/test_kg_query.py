@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -124,6 +126,7 @@ def test_demo_graph_status_returns_deterministic_in_memory_snapshot():
     assert set(first["counts_by_node_kind"]) == set(model.NODE_KINDS)
     assert set(first["counts_by_edge_kind"]) == set(model.EDGE_KINDS)
     assert first["node_count"] > 0 and first["edge_count"] > 0
+    assert first["field_count"] > 0
     assert kg_query._demo_graph_snapshot() is kg_query._demo_graph_snapshot()
 
 
@@ -161,6 +164,7 @@ def test_graph_status_live_snapshot_reads_meta_and_never_leaks_os_path(tmp_path)
         assert payload["source_mode"] == "live"
         assert payload["node_count"] == meta.node_count
         assert payload["edge_count"] == meta.edge_count
+        assert payload["field_count"] == 0
         assert payload["counts_by_node_kind"] == meta.counts_by_node_kind
         assert payload["counts_by_edge_kind"] == meta.counts_by_edge_kind
         encoded = json.dumps(payload)
@@ -185,6 +189,7 @@ def test_demo_search_exact_match_ranks_first_and_returns_node_fields():
     assert isinstance(top["summary"], str) and top["summary"]
     assert isinstance(top["attributes"], dict)
     assert top["attributes"]["object_type"] == "VIEW"
+    assert top["matched_fields"] == []
 
     by_id = kg_query.graph_search(None, "view:IND.vMB51", demo_mode=True)
     assert by_id["items"][0]["node_id"] == "view:IND.vMB51"
@@ -507,3 +512,251 @@ def test_graph_object_cap_is_consistent_between_adapter_and_loader():
 
     assert kg_sql_loader.MAX_GRAPH_OBJECTS == 2000
     assert kg_sql_loader.MAX_GRAPH_VIEW_DEFINITIONS == 2000
+
+
+def _write_field_snapshot(tmp_path, name="fields"):
+    nodes = (
+        model.GraphNode("table:BW.Target", "table", "Target", "BW", "target table"),
+        model.GraphNode("table:IND.Other", "table", "Other", "IND", "other table"),
+        model.GraphNode("view:IND.vTarget", "view", "vTarget", "IND", "target view"),
+    )
+    edges = ()
+    fields = (
+        model.ObjectField("table:BW.Target", "FechaProcesoLote", "catalog_column", ""),
+        model.ObjectField("table:BW.Target", "CódigoPlanta", "sql_select", ""),
+        model.ObjectField("table:IND.Other", "OtraCosa", "catalog_column", ""),
+        model.ObjectField("view:IND.vTarget", "FechaProcesoLote", "sql_select", ""),
+    )
+    meta = model.GraphSnapshotMeta(
+        schema_version=model.SCHEMA_VERSION,
+        graph_hash=model.canonical_graph_hash(nodes, edges, fields),
+        built_at="2026-12-18T00:00:00Z",
+        source_mode="live",
+        node_count=len(nodes),
+        edge_count=0,
+        counts_by_node_kind={
+            kind: sum(1 for node in nodes if node.kind == kind)
+            for kind in model.NODE_KINDS
+        },
+        counts_by_edge_kind={kind: 0 for kind in model.EDGE_KINDS},
+    )
+    sqlite_path, manifest_path = kg_sqlite.write_graph_snapshot(
+        tmp_path / name, nodes, edges, meta, fields=fields
+    )
+    return manifest_path, sqlite_path, nodes, meta, fields
+
+
+def test_field_search_matches_camelcase_multitoken_and_diacritics(tmp_path):
+    manifest, _, _, _, _ = _write_field_snapshot(tmp_path)
+    for query in (
+        "FechaProcesoLote",
+        "fecha proceso lote",
+        "fechaprocesolote",
+        "fecha lote",
+    ):
+        payload = kg_query.graph_search(manifest, query)
+        assert payload["status"] == "ok"
+        by_id = {item["node_id"]: item for item in payload["items"]}
+        assert set(by_id) >= {"table:BW.Target", "view:IND.vTarget"}
+        assert {
+            "name": "FechaProcesoLote",
+            "source": "catalog_column",
+        } in by_id["table:BW.Target"]["matched_fields"]
+        assert {
+            "name": "FechaProcesoLote",
+            "source": "sql_select",
+        } in by_id["view:IND.vTarget"]["matched_fields"]
+
+    accented = kg_query.graph_search(manifest, "codigo planta")
+    assert accented["status"] == "ok"
+    target = next(
+        item for item in accented["items"] if item["node_id"] == "table:BW.Target"
+    )
+    assert target["matched_fields"] == [
+        {"name": "CódigoPlanta", "source": "sql_select"}
+    ]
+
+    exact_node = kg_query.graph_search(manifest, "Target")
+    assert exact_node["status"] == "ok"
+    assert all(item["matched_fields"] == [] for item in exact_node["items"])
+
+
+def test_field_search_respects_filters_ordering_and_pagination(tmp_path):
+    manifest, _, _, _, _ = _write_field_snapshot(tmp_path)
+    filtered = kg_query.graph_search(
+        manifest, "fecha proceso lote", kind="view", schema_name="IND"
+    )
+    assert [item["node_id"] for item in filtered["items"]] == ["view:IND.vTarget"]
+    assert filtered["items"][0]["matched_fields"]
+
+    bw_only = kg_query.graph_search(
+        manifest, "fecha proceso lote", schema_name="BW"
+    )
+    assert [item["node_id"] for item in bw_only["items"]] == ["table:BW.Target"]
+
+    truncated = kg_query.graph_search(manifest, "fecha proceso lote", max_rows=1)
+    assert truncated["truncated"] is True
+    assert len(truncated["items"]) == 1
+    assert truncated["items"][0]["node_id"] == "table:BW.Target"
+
+    full = kg_query.graph_search(manifest, "fecha proceso lote", max_rows=10)
+    assert [item["node_id"] for item in full["items"]] == [
+        "table:BW.Target", "view:IND.vTarget",
+    ]
+    assert full["truncated"] is False
+
+
+def test_field_search_caps_matched_fields_per_node(tmp_path):
+    nodes = (model.GraphNode("table:BW.Wide", "table", "Wide", "BW", "wide table"),)
+    fields = tuple(
+        model.ObjectField(
+            "table:BW.Wide", f"Campo T{index}", "catalog_column", ""
+        )
+        for index in range(kg_query.MAX_MATCHED_FIELDS + 5)
+    )
+    meta = model.GraphSnapshotMeta(
+        schema_version=model.SCHEMA_VERSION,
+        graph_hash=model.canonical_graph_hash(nodes, (), fields),
+        built_at="2026-12-18T00:00:00Z",
+        source_mode="live",
+        node_count=1,
+        edge_count=0,
+        counts_by_node_kind={
+            kind: (1 if kind == "table" else 0) for kind in model.NODE_KINDS
+        },
+        counts_by_edge_kind={kind: 0 for kind in model.EDGE_KINDS},
+    )
+    sqlite_path, _ = kg_sqlite.write_graph_snapshot(
+        tmp_path / "wide", nodes, (), meta, fields=fields
+    )
+    payload = kg_query.graph_search(sqlite_path, "campo")
+    assert payload["status"] == "ok"
+    item = payload["items"][0]
+    assert item["node_id"] == "table:BW.Wide"
+    assert len(item["matched_fields"]) == kg_query.MAX_MATCHED_FIELDS
+    assert len({field["name"] for field in item["matched_fields"]}) == (
+        kg_query.MAX_MATCHED_FIELDS
+    )
+
+
+def test_field_search_status_and_demo_search(tmp_path):
+    manifest, _, _, meta, fields = _write_field_snapshot(tmp_path)
+    status = kg_query.graph_status(manifest)
+    assert status["status"] == "ok"
+    assert status["schema_version"] == model.SCHEMA_VERSION
+    assert status["field_count"] == len(fields)
+    assert "field_count" in kg_query.graph_status(None, demo_mode=True)
+    assert kg_query.graph_status(None, demo_mode=True)["field_count"] > 0
+
+    demo = kg_query.graph_search(None, "FechaProcesoLote", demo_mode=True)
+    assert demo["status"] == "ok"
+    view = next(
+        item for item in demo["items"]
+        if item["node_id"] == "view:IND.vZPR_CONSULTA_ETIQ_N"
+    )
+    assert {
+        "name": "FechaProcesoLote",
+        "source": "catalog_column",
+    } in view["matched_fields"]
+
+    multi = kg_query.graph_search(None, "fecha proceso lote", demo_mode=True)
+    assert any(
+        item["node_id"] == "view:IND.vZPR_CONSULTA_ETIQ_N"
+        and {"name": "FechaProcesoLote", "source": "catalog_column"}
+        in item["matched_fields"]
+        for item in multi["items"]
+    )
+
+    diacritic = kg_query.graph_search(None, "codigo planta", demo_mode=True)
+    assert any(
+        item["node_id"] == "view:IND.vZPR_CONSULTA_ETIQ_N"
+        and {"name": "CódigoPlanta", "source": "catalog_column"}
+        in item["matched_fields"]
+        for item in diacritic["items"]
+    )
+
+    special = kg_query.graph_search(
+        manifest, 'Fecha" OR NOT (ProcesoLote) * :'
+    )
+    assert special["status"] in ("ok", "no_matching_evidence")
+
+
+def _write_legacy_v10_snapshot(tmp_path):
+    out = tmp_path / "legacy-graph"
+    out.mkdir()
+    nodes = (
+        model.GraphNode("table:BW.Legacy", "table", "Legacy", "BW", "legacy table"),
+    )
+    digest = model.canonical_graph_hash(nodes, ())
+    sqlite_path = out / "legacy.sqlite"
+    with closing(sqlite3.connect(sqlite_path)) as con, con:
+        con.executescript(
+            """
+            CREATE TABLE kg_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE kg_nodes (
+                node_id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+                schema_name TEXT, summary TEXT NOT NULL, attributes_json TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE kg_edges (
+                source_id TEXT NOT NULL, target_id TEXT NOT NULL, kind TEXT NOT NULL,
+                confidence TEXT NOT NULL, detail TEXT NOT NULL,
+                PRIMARY KEY (source_id, target_id, kind)
+            ) WITHOUT ROWID;
+            CREATE VIRTUAL TABLE kg_nodes_fts USING fts5(
+                node_id UNINDEXED, kind UNINDEXED, name, schema_name, summary
+            );
+            """
+        )
+        node_counts = {kind: 0 for kind in model.NODE_KINDS}
+        node_counts["table"] = 1
+        edge_counts = {kind: 0 for kind in model.EDGE_KINDS}
+        con.executemany(
+            "INSERT INTO kg_meta VALUES (?, ?)",
+            [
+                ("schema_version", "1.0"),
+                ("graph_hash", digest),
+                ("built_at", "2026-01-01T00:00:00+00:00"),
+                ("source_mode", "demo"),
+                ("node_count", "1"),
+                ("edge_count", "0"),
+                ("counts_by_node_kind", json.dumps(node_counts)),
+                ("counts_by_edge_kind", json.dumps(edge_counts)),
+            ],
+        )
+        con.execute(
+            "INSERT INTO kg_nodes VALUES (?, ?, ?, ?, ?, ?)",
+            ("table:BW.Legacy", "table", "Legacy", "BW", "legacy table", "[]"),
+        )
+        con.execute(
+            "INSERT INTO kg_nodes_fts (node_id, kind, name, schema_name, summary) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("table:BW.Legacy", "table", "Legacy", "BW", "legacy table"),
+        )
+    manifest_path = out / "current.json"
+    manifest = {
+        "schema_version": "1.0",
+        "db_file": sqlite_path.name,
+        "graph_hash": digest,
+        "built_at": "2026-01-01T00:00:00+00:00",
+        "source_mode": "demo",
+        "node_count": 1,
+        "edge_count": 0,
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest_path, sqlite_path
+
+
+def test_legacy_v10_snapshot_status_search_and_no_field_matches(tmp_path):
+    manifest, sqlite_path = _write_legacy_v10_snapshot(tmp_path)
+    for configured in (manifest, sqlite_path):
+        status = kg_query.graph_status(configured)
+        assert status["status"] == "ok"
+        assert status["schema_version"] == "1.0"
+        assert status["field_count"] == 0
+        search = kg_query.graph_search(configured, "Legacy")
+        assert search["status"] == "ok"
+        assert search["items"][0]["node_id"] == "table:BW.Legacy"
+        assert search["items"][0]["matched_fields"] == []
+        missing_field = kg_query.graph_search(configured, "fecha proceso lote")
+        assert missing_field["status"] == "no_matching_evidence"
+        assert missing_field["items"] == []

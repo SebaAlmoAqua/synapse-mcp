@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -65,7 +66,7 @@ def test_write_creates_generation_manifest_and_no_sidecars(tmp_path):
     assert sorted(p.name for p in sqlite_path.parent.iterdir()) == ["current.json", sqlite_path.name]
     manifest = json.loads(manifest_path.read_bytes().decode("utf-8"))
     assert manifest == {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "db_file": sqlite_path.name,
         "graph_hash": meta.graph_hash,
         "built_at": meta.built_at,
@@ -75,7 +76,10 @@ def test_write_creates_generation_manifest_and_no_sidecars(tmp_path):
     }
     with closing(sqlite3.connect(sqlite_path)) as con:
         assert con.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-        for table in ("kg_meta", "kg_nodes", "kg_edges", "kg_nodes_fts"):
+        for table in (
+            "kg_meta", "kg_nodes", "kg_edges", "kg_nodes_fts",
+            "kg_object_fields", "kg_object_fields_fts",
+        ):
             row = con.execute(
                 "SELECT 1 FROM sqlite_master WHERE name = ?", (table,)
             ).fetchone()
@@ -85,6 +89,7 @@ def test_write_creates_generation_manifest_and_no_sidecars(tmp_path):
                 con.execute(f"SELECT rowid FROM {table} LIMIT 0")
         assert con.execute("SELECT COUNT(*) FROM kg_nodes").fetchone()[0] == len(nodes)
         assert con.execute("SELECT COUNT(*) FROM kg_edges").fetchone()[0] == len(edges)
+        assert con.execute("SELECT COUNT(*) FROM kg_object_fields").fetchone()[0] == 0
         hit = con.execute(
             "SELECT node_id FROM kg_nodes_fts WHERE kg_nodes_fts MATCH 'Items'"
         ).fetchall()
@@ -98,6 +103,10 @@ def test_write_creates_generation_manifest_and_no_sidecars(tmp_path):
         indexes = {row[0] for row in con.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index'"
         )}
+        fts_sql = con.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'kg_object_fields_fts'"
+        ).fetchone()[0]
+        assert "unicode61" in fts_sql and "remove_diacritics 2" in fts_sql
     assert {"kg_nodes_kind_name", "kg_nodes_schema_kind", "kg_edges_target_kind", "kg_edges_source_kind"} <= indexes
 
 
@@ -107,7 +116,7 @@ def test_write_replaces_manifest_with_new_generation(tmp_path):
     new_nodes = nodes + (model.GraphNode("schema:IND", "schema", "IND", None, "Synapse schema IND"),)
     new_edges = edges
     new_meta = model.GraphSnapshotMeta(
-        "1.0", model.canonical_graph_hash(new_nodes, new_edges),
+        "1.1", model.canonical_graph_hash(new_nodes, new_edges),
         "2026-01-02T00:00:00+00:00", "live", len(new_nodes), len(new_edges),
         {"schema": 2, "table": 1, "view": 0, "domain_key": 1, "incident_hint": 0},
         {"belongs_to_schema": 1, "view_over_object": 0, "has_join_key": 1, "has_incident_hint": 0},
@@ -238,7 +247,7 @@ def test_reader_opens_manifest_and_direct_sqlite_readonly(tmp_path):
         assert opened is not None
         con, path, opened_meta = opened
         assert path == sqlite_path
-        assert opened_meta["schema_version"] == "1.0"
+        assert opened_meta["schema_version"] == "1.1"
         assert opened_meta["graph_hash"] == meta.graph_hash
         rows = con.execute(
             "SELECT node_id FROM kg_nodes ORDER BY node_id"
@@ -250,7 +259,7 @@ def test_reader_opens_manifest_and_direct_sqlite_readonly(tmp_path):
         assert opened is not None
         con, path, opened_meta = opened
         assert path == sqlite_path
-        assert opened_meta["schema_version"] == "1.0"
+        assert opened_meta["schema_version"] == "1.1"
         assert opened_meta["graph_hash"] == meta.graph_hash
     after = {
         p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in out.iterdir()
@@ -358,6 +367,224 @@ def test_reader_verifies_required_tables_and_rejects_binary_text(tmp_path):
         con.execute("INSERT INTO kg_meta VALUES ('schema_version', '1.0')")
     with pytest.raises(GraphStoreError) as exc:
         with store.open_graph_readonly(broken) as opened:
+            if opened is not None:
+                opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
+    assert str(exc.value) == UNREADABLE
+
+
+def test_write_with_object_fields_roundtrip_precedence_and_fts(tmp_path):
+    nodes, edges, meta = sample_graph()
+    fields = (
+        model.ObjectField("table:BW.Items", "FechaProcesoLote", "catalog_column", ""),
+        model.ObjectField("table:BW.Items", "CódigoPlanta", "sql_select", ""),
+        model.ObjectField("table:BW.Items", "material_id", "sql_select", ""),
+        model.ObjectField("table:BW.Items", "material_id", "catalog_column", ""),
+        model.ObjectField("table:BW.Items", "bad;drop", "catalog_column", ""),
+        model.ObjectField("table:BW.Missing", "GhostField", "catalog_column", ""),
+    )
+    meta = replace(
+        meta, graph_hash=model.canonical_graph_hash(nodes, edges, fields)
+    )
+    sqlite_path, _ = store.write_graph_snapshot(
+        tmp_path / "graph", nodes, edges, meta, fields=fields
+    )
+    with store.open_graph_readonly(sqlite_path) as opened:
+        assert opened is not None
+        con, _, _ = opened
+        rows = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT node_id, field_name, field_source, search_text "
+                "FROM kg_object_fields ORDER BY node_id, field_name"
+            ).fetchall()
+        ]
+        assert rows == [
+            (
+                "table:BW.Items", "CódigoPlanta", "sql_select",
+                "codigo planta codigoplanta",
+            ),
+            (
+                "table:BW.Items", "FechaProcesoLote", "catalog_column",
+                "fecha proceso lote fechaprocesolote",
+            ),
+            (
+                "table:BW.Items", "material_id", "catalog_column",
+                "material id materialid",
+            ),
+        ]
+        assert "bad" not in json.dumps(rows)
+        assert "GhostField" not in json.dumps(rows)
+        hit = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT node_id FROM kg_object_fields_fts "
+                "WHERE kg_object_fields_fts MATCH ?",
+                ('"fecha" AND "proceso" AND "lote"',),
+            ).fetchall()
+        ]
+        assert hit == [("table:BW.Items",)]
+        accent = [
+            tuple(row)
+            for row in con.execute(
+                "SELECT node_id FROM kg_object_fields_fts "
+                "WHERE kg_object_fields_fts MATCH '\"codigo\"'"
+            ).fetchall()
+        ]
+        assert accent == [("table:BW.Items",)]
+        assert sqlite_path.name.endswith(f"{meta.graph_hash[:16]}.sqlite")
+
+
+def test_write_rejects_unknown_schema_version(tmp_path):
+    nodes, edges, meta = sample_graph()
+    bad = replace(meta, schema_version="9.9")
+    with pytest.raises(GraphStoreError) as exc:
+        store.write_graph_snapshot(tmp_path / "graph", nodes, edges, bad)
+    assert exc.value.code == "source_error"
+    assert not (tmp_path / "graph").exists()
+
+
+def test_reader_rejects_unknown_manifest_and_db_schema_versions(tmp_path):
+    out = tmp_path / "graph"
+    _, _, _, sqlite_path, manifest_path = write_sample(out)
+    _rewrite_manifest(manifest_path, lambda data: data.__setitem__("schema_version", "1.2"))
+    with pytest.raises(GraphStoreError) as exc:
+        store.resolve_graph_sqlite_path(manifest_path)
+    assert str(exc.value) == UNREADABLE
+
+    _rewrite_manifest(manifest_path, lambda data: data.__setitem__("schema_version", "1.1"))
+    with closing(sqlite3.connect(sqlite_path)) as con, con:
+        con.execute("UPDATE kg_meta SET value = '9.9' WHERE key = 'schema_version'")
+    with pytest.raises(GraphStoreError) as exc:
+        with store.open_graph_readonly(manifest_path) as opened:
+            if opened is not None:
+                opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
+    assert str(exc.value) == UNREADABLE
+
+
+def test_reader_accepts_legacy_v10_snapshot_without_field_tables(tmp_path):
+    out = tmp_path / "legacy"
+    out.mkdir()
+    nodes = (
+        model.GraphNode("table:BW.Legacy", "table", "Legacy", "BW", "legacy table", ()),
+    )
+    edges = ()
+    digest = model.canonical_graph_hash(nodes, edges)
+    sqlite_path = out / "legacy.sqlite"
+    with closing(sqlite3.connect(sqlite_path)) as con, con:
+        con.executescript(
+            """
+            CREATE TABLE kg_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE kg_nodes (
+                node_id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+                schema_name TEXT, summary TEXT NOT NULL, attributes_json TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE kg_edges (
+                source_id TEXT NOT NULL, target_id TEXT NOT NULL, kind TEXT NOT NULL,
+                confidence TEXT NOT NULL, detail TEXT NOT NULL,
+                PRIMARY KEY (source_id, target_id, kind)
+            ) WITHOUT ROWID;
+            CREATE VIRTUAL TABLE kg_nodes_fts USING fts5(
+                node_id UNINDEXED, kind UNINDEXED, name, schema_name, summary
+            );
+            """
+        )
+        node_counts = {kind: 0 for kind in model.NODE_KINDS}
+        node_counts["table"] = 1
+        edge_counts = {kind: 0 for kind in model.EDGE_KINDS}
+        con.executemany(
+            "INSERT INTO kg_meta VALUES (?, ?)",
+            [
+                ("schema_version", "1.0"),
+                ("graph_hash", digest),
+                ("built_at", "2026-01-01T00:00:00+00:00"),
+                ("source_mode", "demo"),
+                ("node_count", "1"),
+                ("edge_count", "0"),
+                ("counts_by_node_kind", json.dumps(node_counts)),
+                ("counts_by_edge_kind", json.dumps(edge_counts)),
+            ],
+        )
+        con.execute(
+            "INSERT INTO kg_nodes VALUES (?, ?, ?, ?, ?, ?)",
+            ("table:BW.Legacy", "table", "Legacy", "BW", "legacy table", "[]"),
+        )
+        con.execute(
+            "INSERT INTO kg_nodes_fts (node_id, kind, name, schema_name, summary) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("table:BW.Legacy", "table", "Legacy", "BW", "legacy table"),
+        )
+    manifest_path = out / "current.json"
+    manifest = {
+        "schema_version": "1.0",
+        "db_file": sqlite_path.name,
+        "graph_hash": digest,
+        "built_at": "2026-01-01T00:00:00+00:00",
+        "source_mode": "demo",
+        "node_count": 1,
+        "edge_count": 0,
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    for configured in (manifest_path, sqlite_path):
+        with store.open_graph_readonly(configured) as opened:
+            assert opened is not None
+            con, path, meta = opened
+            assert path == sqlite_path
+            assert meta["schema_version"] == "1.0"
+            tables = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            assert "kg_object_fields" not in tables
+
+
+def test_reader_rejects_v11_snapshot_missing_field_tables(tmp_path):
+    out = tmp_path / "legacy"
+    out.mkdir()
+    nodes = (
+        model.GraphNode("table:BW.Legacy", "table", "Legacy", "BW", "legacy table", ()),
+    )
+    edges = ()
+    digest = model.canonical_graph_hash(nodes, edges)
+    sqlite_path = out / "broken.sqlite"
+    with closing(sqlite3.connect(sqlite_path)) as con, con:
+        con.executescript(
+            """
+            CREATE TABLE kg_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE kg_nodes (
+                node_id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+                schema_name TEXT, summary TEXT NOT NULL, attributes_json TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE kg_edges (
+                source_id TEXT NOT NULL, target_id TEXT NOT NULL, kind TEXT NOT NULL,
+                confidence TEXT NOT NULL, detail TEXT NOT NULL,
+                PRIMARY KEY (source_id, target_id, kind)
+            ) WITHOUT ROWID;
+            CREATE VIRTUAL TABLE kg_nodes_fts USING fts5(
+                node_id UNINDEXED, kind UNINDEXED, name, schema_name, summary
+            );
+            """
+        )
+        node_counts = {kind: 0 for kind in model.NODE_KINDS}
+        node_counts["table"] = 1
+        edge_counts = {kind: 0 for kind in model.EDGE_KINDS}
+        con.executemany(
+            "INSERT INTO kg_meta VALUES (?, ?)",
+            [
+                ("schema_version", "1.1"),
+                ("graph_hash", digest),
+                ("built_at", "2026-01-01T00:00:00+00:00"),
+                ("source_mode", "demo"),
+                ("node_count", "1"),
+                ("edge_count", "0"),
+                ("counts_by_node_kind", json.dumps(node_counts)),
+                ("counts_by_edge_kind", json.dumps(edge_counts)),
+            ],
+        )
+    with pytest.raises(GraphStoreError) as exc:
+        with store.open_graph_readonly(sqlite_path) as opened:
             if opened is not None:
                 opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
     assert str(exc.value) == UNREADABLE

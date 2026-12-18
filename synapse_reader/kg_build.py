@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
-from .catalog import extract_sql_references
+from .catalog import extract_select_columns, extract_sql_references
 from .contracts import (
     ALLOWED_SCHEMAS,
     CatalogUnavailable,
@@ -35,9 +35,12 @@ from .kg_model import (
     GraphNode,
     GraphSnapshotMeta,
     NODE_KINDS,
+    ObjectField,
     SCHEMA_VERSION,
     canonical_graph_hash,
+    canonical_object_fields,
     domain_key_node_id,
+    is_sensitive_field_name,
     graph_build_allowed,
     incident_hint_node_id,
     object_node_id,
@@ -65,6 +68,8 @@ _SENSITIVE_COLUMNS = frozenset(
 _EVIDENCE_OBJECT_RE = re.compile(
     r"^kg:(view|table):([A-Za-z0-9_]+)\.([A-Za-z0-9_ -]+)$"
 )
+_VIEW_HEADER_RE = re.compile(r"^\s*CREATE\s+(?:OR\s+ALTER\s+)?VIEW\b", re.IGNORECASE)
+_VIEW_AS_RE = re.compile(r"\bAS\b", re.IGNORECASE)
 
 _EXACT_JOIN_KEYS: dict[str, str] = {
     "material_id": "sap_material",
@@ -133,8 +138,7 @@ _COMPONENT_TARGETS: dict[str, tuple[str, ...]] = {
 
 
 def _is_sensitive_column(name: str) -> bool:
-    lowered = name.strip().casefold()
-    return lowered in _SENSITIVE_COLUMNS or lowered.startswith("addr")
+    return is_sensitive_field_name(name)
 
 
 def normalize_column_name(name: str) -> str:
@@ -278,12 +282,74 @@ def _latest_confirmed_hints(
     return latest
 
 
+def _view_select_columns(sql_text: str) -> list[str]:
+    """Resolve SELECT projection names from raw SELECT or CREATE VIEW SQL."""
+    columns = extract_select_columns(sql_text)
+    if columns or not _VIEW_HEADER_RE.search(sql_text):
+        return columns
+    match = _VIEW_AS_RE.search(sql_text)
+    if match is None:
+        return []
+    return extract_select_columns(sql_text[match.end():])
+
+
+def build_object_fields(inputs: GraphInputs) -> tuple[ObjectField, ...]:
+    """Index bounded safe table/view fields from catalog and view SQL."""
+    object_by_key = _collect_objects(inputs.objects)
+    column_map = _collect_columns(inputs.object_columns, object_by_key)
+    candidates: list[ObjectField] = []
+    for key, obj in sorted(
+        object_by_key.items(),
+        key=lambda pair: (_SCHEMA_ORDER[pair[1].schema], pair[1].name.casefold()),
+    ):
+        node_id = _object_id(obj)
+        for column in column_map.get(key, ()):
+            if _is_sensitive_column(column.name):
+                continue
+            candidates.append(
+                ObjectField(node_id, column.name, "catalog_column", "")
+            )
+
+    definitions: list[tuple[tuple[int, str, str, str], TableSummary, str]] = []
+    for definition in inputs.view_definitions:
+        schema = (
+            definition.schema.upper() if isinstance(definition.schema, str) else ""
+        )
+        if schema not in _ALLOWED_SCHEMAS or not isinstance(definition.name, str):
+            continue
+        key = (schema, definition.name.casefold())
+        obj = object_by_key.get(key)
+        if obj is None or obj.table_type != "VIEW":
+            continue
+        sql_text = definition.definition_sql
+        if not isinstance(sql_text, str) or not sql_text.strip():
+            continue
+        definitions.append(
+            (
+                (_SCHEMA_ORDER[schema], obj.name.casefold(), obj.name, sql_text),
+                obj,
+                sql_text,
+            )
+        )
+    definitions.sort(key=lambda item: item[0])
+    for _, obj, sql_text in definitions:
+        node_id = _object_id(obj)
+        for raw_name in _view_select_columns(sql_text):
+            if _is_sensitive_column(raw_name):
+                continue
+            candidates.append(
+                ObjectField(node_id, raw_name, "sql_select", "")
+            )
+    return canonical_object_fields(candidates)
+
+
 def build_graph(
     inputs: GraphInputs, *, built_at: str | None = None
 ) -> tuple[tuple[GraphNode, ...], tuple[GraphEdge, ...], GraphSnapshotMeta]:
     """Build a deterministic structural graph from catalog metadata signals."""
     object_by_key = _collect_objects(inputs.objects)
     column_map = _collect_columns(inputs.object_columns, object_by_key)
+    fields = build_object_fields(inputs)
 
     nodes: dict[str, GraphNode] = {}
     edges: dict[tuple[str, str, str], GraphEdge] = {}
@@ -552,7 +618,7 @@ def build_graph(
     )
     meta = GraphSnapshotMeta(
         schema_version=SCHEMA_VERSION,
-        graph_hash=canonical_graph_hash(ordered_nodes, ordered_edges),
+        graph_hash=canonical_graph_hash(ordered_nodes, ordered_edges, fields),
         built_at=timestamp,
         source_mode=inputs.source_mode,
         node_count=len(ordered_nodes),
@@ -608,11 +674,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             out_dir = validate_graph_path_str(args.out_dir)
             inputs = build_demo_graph_inputs()
+            fields = build_object_fields(inputs)
             nodes, edges, meta = build_graph(
                 inputs, built_at=datetime.now(timezone.utc).isoformat()
             )
             sqlite_path, manifest_path = write_graph_snapshot(
-                out_dir, nodes, edges, meta
+                out_dir, nodes, edges, meta, fields=fields
             )
             _print_summary(str(sqlite_path), str(manifest_path), meta)
             return 0
@@ -645,11 +712,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         catalog = SynapseCatalog.from_env()
         inputs = load_live_graph_inputs(catalog, memory_db=memory_db)
+        fields = build_object_fields(inputs)
         nodes, edges, meta = build_graph(
             inputs, built_at=datetime.now(timezone.utc).isoformat()
         )
         sqlite_path, manifest_path = write_graph_snapshot(
-            out_dir, nodes, edges, meta
+            out_dir, nodes, edges, meta, fields=fields
         )
         _print_summary(str(sqlite_path), str(manifest_path), meta)
         return 0

@@ -110,6 +110,8 @@ _COLUMNS: dict[tuple[str, str], tuple[ColumnInfo, ...]] = {
         ColumnInfo(2, "codigo_material", "nvarchar", 50, None, None, False),
         ColumnInfo(3, "descripcion", "nvarchar", 200, None, None, True),
         ColumnInfo(4, "centro", "nvarchar", 10, None, None, True),
+        ColumnInfo(5, "FechaProcesoLote", "datetime2", None, None, 0, True),
+        ColumnInfo(6, "CódigoPlanta", "nvarchar", 20, None, None, True),
     ),
     ("IND_GOLD", "SHOPLOGIX_FACT_PAROS"): (
         ColumnInfo(1, "material_id", "int", None, 10, 0, False),
