@@ -140,10 +140,23 @@ _TOKEN = re.compile(
     r"(?P<word>[\w@$#]+)|(?P<quote>['\"\[])|(?P<symbol>.)"
 )
 _COMMENT_MARK = re.compile(r"/\*|\*/")
+_UNTERMINATED_CONSTRUCTS = {
+    "'": "single_quoted_literal",
+    '"': "double_quoted_identifier",
+    "[": "bracketed_identifier",
+}
+
+
+class SqlTokenizationError(ValueError):
+    """Raised when SQL tokenization hits an unterminated construct."""
+
+    def __init__(self, construct: str):
+        super().__init__(f"unterminated {construct}")
+        self.construct = construct
 
 
 def _sql_tokens(sql: str):
-    """Keep quoted identifiers atomic and distinguish keywords from their text."""
+    """Keep quoted identifiers atomic and fail closed on unterminated input."""
     pos = 0
     while pos < len(sql):
         match = _TOKEN.match(sql, pos)
@@ -159,7 +172,7 @@ def _sql_tokens(sql: str):
                     pos = mark.end()
                     break
             else:
-                return
+                raise SqlTokenizationError("block_comment")
             continue
         if kind == "quote":
             close = "]" if value == "[" else value
@@ -167,7 +180,7 @@ def _sql_tokens(sql: str):
             while True:
                 end = sql.find(close, pos)
                 if end < 0:
-                    return
+                    raise SqlTokenizationError(_UNTERMINATED_CONSTRUCTS[value])
                 pos = end + 1
                 if not sql.startswith(close, pos):
                     break
@@ -180,11 +193,292 @@ def _sql_tokens(sql: str):
             yield kind, value
 
 
+def sql_sha256(sql_text: str) -> str:
+    """Return the lowercase SHA-256 hex digest of exact UTF-8 SQL text."""
+    return hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
+
+
+_SELECT_STOP_WORDS = frozenset(
+    {
+        "FROM", "INTO", "WHERE", "GROUP", "HAVING", "ORDER",
+        "UNION", "EXCEPT", "INTERSECT", "FOR", "OPTION",
+    }
+)
+_ALIAS_FORBIDDEN_WORDS = frozenset(
+    {
+        "SELECT", "WITH", "TOP", "CASE", "END", "NULL", "TRUE", "FALSE",
+        "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "THEN", "ELSE",
+        "WHEN", "OVER", "ASC", "DESC", "COLLATE", "AS", "FROM", "WHERE",
+        "GROUP", "HAVING", "ORDER", "UNION", "JOIN", "ON", "BY", "INTO",
+        "EXCEPT", "INTERSECT", "FOR", "OPTION", "APPLY", "CROSS", "OUTER",
+        "INNER", "LEFT", "RIGHT", "FULL", "ALL", "DISTINCT", "EXISTS",
+    }
+)
+_NON_EXPR_END_WORDS = frozenset(
+    {
+        "AND", "OR", "NOT", "AS", "CASE", "WHEN", "THEN", "ELSE", "IS",
+        "IN", "LIKE", "BETWEEN", "OVER", "COLLATE", "DISTINCT", "ALL",
+        "CAST", "CONVERT", "FROM", "BY", "ON",
+    }
+)
+_SAFE_COLUMN_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_ -]*$")
+
+
+def _safe_column_name(value: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if (
+        not name
+        or len(name) > MAX_OBJECT_NAME_LENGTH
+        or "--" in name
+        or not _SAFE_COLUMN_NAME.fullmatch(name)
+    ):
+        return None
+    return name
+
+
+def _skip_balanced_parens(tokens, index: int) -> int:
+    if index >= len(tokens) or tokens[index] != ("symbol", "("):
+        return index
+    depth = 1
+    cursor = index + 1
+    while cursor < len(tokens) and depth > 0:
+        if tokens[cursor] == ("symbol", "("):
+            depth += 1
+        elif tokens[cursor] == ("symbol", ")"):
+            depth -= 1
+        cursor += 1
+    return cursor
+
+
+def _alias_name(token) -> str | None:
+    kind, value = token
+    if kind == "identifier":
+        return _safe_column_name(value)
+    if kind == "word":
+        if value[:1].isdigit() or value.upper() in _ALIAS_FORBIDDEN_WORDS:
+            return None
+        return _safe_column_name(value)
+    return None
+
+
+def _identifier_part(token) -> bool:
+    kind, value = token
+    if kind == "identifier":
+        return bool(value.strip())
+    if kind == "word":
+        return (
+            not value[:1].isdigit()
+            and value.upper() not in _ALIAS_FORBIDDEN_WORDS
+        )
+    return False
+
+
+def _is_wildcard_item(item) -> bool:
+    if len(item) == 1 and item[0] == ("symbol", "*"):
+        return True
+    if len(item) >= 3 and item[-1] == ("symbol", "*") and item[-2] == ("symbol", "."):
+        prefix = item[:-2]
+        if len(prefix) % 2 == 1:
+            for idx, token in enumerate(prefix):
+                if idx % 2 == 0 and not _identifier_part(token):
+                    return False
+                if idx % 2 == 1 and token != ("symbol", "."):
+                    return False
+            return True
+    return False
+
+
+def _qualified_column_name(item) -> str | None:
+    if not item or len(item) % 2 == 0:
+        return None
+    for idx, token in enumerate(item):
+        if idx % 2 == 0 and not _identifier_part(token):
+            return None
+        if idx % 2 == 1 and token != ("symbol", "."):
+            return None
+    kind, value = item[-1]
+    return _safe_column_name(value)
+
+
+def _can_end_expression(token) -> bool:
+    kind, value = token
+    if token == ("symbol", ")"):
+        return True
+    if kind in {"identifier", "literal"}:
+        return True
+    if kind == "word":
+        return value.upper() == "END" or value.upper() not in _NON_EXPR_END_WORDS
+    return False
+
+
+def _classify_projection_item(item) -> str | None:
+    if not item or _is_wildcard_item(item):
+        return None
+    if len(item) >= 3 and item[1] == ("symbol", "="):
+        alias = _alias_name(item[0])
+        if alias:
+            return alias
+    if (
+        len(item) >= 3
+        and item[-2][0] == "word"
+        and item[-2][1].upper() == "AS"
+    ):
+        alias = _alias_name(item[-1])
+        if alias:
+            return alias
+    column = _qualified_column_name(item)
+    if column:
+        return column
+    if len(item) >= 2 and _can_end_expression(item[-2]):
+        return _alias_name(item[-1])
+    return None
+
+
+def extract_select_columns(sql_text: str) -> list[str]:
+    """Return ordered, unique, safe output column names of a top-level SELECT.
+
+    Contract: resolves plain or qualified column names and explicit, implicit,
+    or assignment aliases of the outer projection (WITH CTE and UNION first
+    branch). Wildcards (`*`, `alias.*`), expressions without a resolvable
+    alias, non-SELECT statements, and malformed SQL are omitted, so the result
+    never invents names or emits raw SQL fragments.
+    """
+    if not isinstance(sql_text, str) or not sql_text.strip():
+        return []
+    try:
+        tokens = list(_sql_tokens(sql_text))
+    except SqlTokenizationError:
+        return []
+    if not tokens:
+        return []
+    index = 0
+    length = len(tokens)
+    while index < length and tokens[index] == ("symbol", ";"):
+        index += 1
+
+    if index < length and tokens[index][0] == "word" and tokens[index][1].upper() == "WITH":
+        index += 1
+        while index < length:
+            if tokens[index][0] not in {"word", "identifier"}:
+                return []
+            index += 1
+            if index < length and tokens[index] == ("symbol", "("):
+                index = _skip_balanced_parens(tokens, index)
+            if not (
+                index < length
+                and tokens[index][0] == "word"
+                and tokens[index][1].upper() == "AS"
+            ):
+                return []
+            index += 1
+            if index >= length or tokens[index] != ("symbol", "("):
+                return []
+            index = _skip_balanced_parens(tokens, index)
+            if index < length and tokens[index] == ("symbol", ","):
+                index += 1
+                continue
+            break
+
+    if (
+        index + 1 < length
+        and tokens[index] == ("symbol", "(")
+        and tokens[index + 1][0] == "word"
+        and tokens[index + 1][1].upper() == "SELECT"
+    ):
+        index += 1
+
+    if not (
+        index < length
+        and tokens[index][0] == "word"
+        and tokens[index][1].upper() == "SELECT"
+    ):
+        return []
+    index += 1
+
+    while index < length and tokens[index][0] == "word":
+        upper = tokens[index][1].upper()
+        if upper in {"DISTINCT", "ALL"}:
+            index += 1
+            continue
+        if upper == "TOP":
+            index += 1
+            if index < length and tokens[index] == ("symbol", "("):
+                index = _skip_balanced_parens(tokens, index)
+            elif index < length and tokens[index][0] in {"word", "identifier"}:
+                index += 1
+            if (
+                index < length
+                and tokens[index][0] == "word"
+                and tokens[index][1].upper() == "PERCENT"
+            ):
+                index += 1
+            if (
+                index + 1 < length
+                and tokens[index][0] == "word"
+                and tokens[index][1].upper() == "WITH"
+                and tokens[index + 1][0] == "word"
+                and tokens[index + 1][1].upper() == "TIES"
+            ):
+                index += 2
+            continue
+        break
+
+    items: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    paren_depth = 0
+    case_depth = 0
+    while index < length:
+        token = tokens[index]
+        if paren_depth == 0 and case_depth == 0:
+            if token in {("symbol", ";"), ("symbol", ")")}:
+                break
+            if token[0] == "word" and token[1].upper() in _SELECT_STOP_WORDS:
+                break
+            if token == ("symbol", ","):
+                items.append(current)
+                current = []
+                index += 1
+                continue
+        if token == ("symbol", "("):
+            paren_depth += 1
+        elif token == ("symbol", ")"):
+            paren_depth = max(0, paren_depth - 1)
+        elif paren_depth == 0 and token[0] == "word":
+            upper = token[1].upper()
+            if upper == "CASE":
+                case_depth += 1
+            elif upper == "END" and case_depth > 0:
+                case_depth -= 1
+        current.append(token)
+        index += 1
+    if current or items:
+        items.append(current)
+
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        name = _classify_projection_item(item)
+        if name is None:
+            continue
+        key = name.casefold()
+        if key not in seen:
+            seen.add(key)
+            names.append(name)
+    return names
+
+
 def extract_sql_references(sql_text: str) -> list[str]:
     """Collect allowed two- and three-part names, including inside subqueries."""
     if not isinstance(sql_text, str):
         return []
-    tokens = list(_sql_tokens(sql_text))
+    tokens = []
+    try:
+        for token in _sql_tokens(sql_text):
+            tokens.append(token)
+    except SqlTokenizationError:
+        pass
     references: set[str] = set()
     for index, (kind, word) in enumerate(tokens):
         if kind != "word" or word.upper() not in {"FROM", "JOIN", "APPLY"}:
@@ -342,9 +636,7 @@ def format_view_definition(
         "table_type": defn.table_type,
         "sql_detected": has_sql,
         "sql_length": len(sql_text) if has_sql else 0,
-        "sql_sha256": (
-            hashlib.sha256(sql_text.encode("utf-8")).hexdigest() if has_sql else None
-        ),
+        "sql_sha256": sql_sha256(sql_text) if has_sql else None,
         "referenced_objects": extract_sql_references(sql_text) if has_sql else [],
     }
     if has_sql and include_sql and reveal_allowed:
