@@ -1,7 +1,7 @@
 # Synapse Reader MCP (`synapse-mcp`)
 
 Read-only Azure Synapse Serverless SQL access exposed over MCP stdio. The
-server exposes twenty-three bounded tools: four catalog metadata tools
+server exposes twenty-five bounded tools: four catalog metadata tools
 (`synapse_catalog_status`, `synapse_tables`, `synapse_columns`,
 `synapse_view_definition`) for the allowed schemas `BW`, `IND`, and `IND_GOLD`;
 four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
@@ -13,11 +13,13 @@ four SAP evidence tools (`synapse_material_master`, `synapse_order_status`,
 contract analyzer (`synapse_contract_analyze`) with strict Serverless
 cost-guards; two local S4 incident-memory tools (`synapse_memory_search`
 and `synapse_memory_record`) backed by an append-only, human-confirmed SQLite
-precedent store; and four local S5 Knowledge Graph tools
-(`synapse_graph_status`, `synapse_graph_search`, `synapse_graph_neighbors`,
-`synapse_graph_impact`) over an immutable-generation SQLite structural snapshot.
-There is no arbitrary SQL execution endpoint and no user-identity or PII data
-access.
+precedent store; two local S7 routing-playbook tools (`synapse_playbook_search`
+and `synapse_playbook_record`) backed by a separate append-only,
+human-confirmed local SQLite routing ledger; and four local S5 Knowledge Graph
+tools (`synapse_graph_status`, `synapse_graph_search`,
+`synapse_graph_neighbors`, `synapse_graph_impact`) over an
+immutable-generation SQLite structural snapshot. There is no arbitrary SQL
+execution endpoint and no user-identity or PII data access.
 
 ## Architecture
 
@@ -26,7 +28,8 @@ sit in the core, a `CatalogSource` port separates reads from the transport, and
 two adapters implement the port (inline demo data and an Entra ID token-bound
 read-only ODBC adapter). The MCP stdio server is a thin composition root that
 validates caller input before touching any source. Incident memory is a
-separate local SQLite precedent store behind a pure domain module; it never
+separate local SQLite precedent store behind a pure domain module; the local
+routing playbook uses the same append-only local-only pattern. Neither store
 reads or writes Synapse.
 
 ```mermaid
@@ -64,6 +67,12 @@ flowchart LR
 - `synapse_reader/incident_memory_sqlite.py`: local Windows-safe, append-only
   SQLite incident-memory store with read-only search, atomic revision
   allocation, and integrity guards. Never connects to Synapse.
+- `synapse_reader/playbook.py`: pure S7 routing-playbook structured-code
+  validators, environment helpers, deterministic synthetic demo routes, and
+  read-only graph-hash staleness comparison. No SQLite or filesystem write I/O.
+- `synapse_reader/playbook_sqlite.py`: local Windows-safe, append-only SQLite
+  routing-playbook ledger with read-only latest-confirmed search, atomic
+  revision allocation, and integrity guards. Never connects to Synapse.
 - `synapse_reader/kg_model.py`: pure Knowledge Graph node/edge domain types,
   canonical node IDs, deterministic graph hashing, and path-confined graph
   helpers. No I/O.
@@ -86,7 +95,7 @@ flowchart LR
 - `synapse_reader/adapter.py`: live read-only ODBC adapter for Synapse
   Serverless SQL using an Entra ID access token and read-only connection
   intent.
-- `synapse_reader/server.py`: MCP stdio server exposing the twenty-three tools.
+- `synapse_reader/server.py`: MCP stdio server exposing the twenty-five tools.
 
 ## Tools
 
@@ -305,6 +314,51 @@ Outside `--demo`, writes require both an absolute `SYNAPSE_MEMORY_DB` and
 `demo: false`. On success it returns `status: "ok"`, `demo: false`, the stored
 `record`, and the historical-precedent `warning`.
 
+### `synapse_playbook_search(term=None, context=None, route_kind=None, max_rows=50)`
+
+Searches the local routing playbook for routing hints. Structured filters are
+optional strict lowercase snake_case ASCII codes (`term`, `context`), an
+allowed closed `route_kind` (`view_column`, `table_column`, `catalog_object`,
+`domain_key`, `table_lookup`), and `max_rows` from 1 to 200 with exact
+`truncated` reporting. `term` matches exact codes, tokens inside snake_case,
+prefixes, or compact alphanumeric matches against `target_field`. Only the
+latest revision per `route_key` is considered, and only when it is human
+`confirmed`; a pending or rejected latest revision hides older confirmations.
+Each item reports `route_key`, `revision`, `status`, structured codes, opaque
+references, optional `target_field`, `verified_sql_sha256`, `verified_graph_hash`,
+`evidence_ref`, `decided_by`, `recorded_at`, `snapshot_status`, `stale`, and
+`demo`. Staleness compares `verified_graph_hash` with the active local
+Knowledge Graph hash read-only: equal is `current`, different is `stale`
+(`stale: true`), and missing, absent, mismatched, or unreadable graph state is
+`unverified`. Routes are local operational routing hints only, never prove live
+Synapse state, and never authorize SQL execution. In `--demo` it serves
+deterministic synthetic confirmed routes with `demo: true`. Outside `--demo`,
+it requires a safe absolute `SYNAPSE_PLAYBOOK_DB` path and returns
+`source_unavailable` with `demo: false` when unconfigured or invalid, never
+falling back to demo data.
+
+### `synapse_playbook_record(route_key, term_code, context_code, route_kind, target_ref, evidence_ref, status="pending", target_field=None, verified_sql_sha256=None, verified_graph_hash=None, decided_by=None)`
+
+Appends one structured revision to the local routing-playbook ledger.
+`route_key`, `term_code`, and `context_code` are strict lowercase snake_case
+ASCII codes without normalization; `route_kind` is the closed enum above;
+`target_ref` and `evidence_ref` are strict opaque ASCII references (`1–128`
+characters, no spaces, URLs, `..`, or `--`); `target_field` is an optional
+single safe ASCII identifier (`1–80` characters; letters, digits, underscore,
+space, hyphen only, rejecting quotes, operators, punctuation, `--`, and `..`);
+`verified_sql_sha256` and `verified_graph_hash` are optional 64-character hex
+digests normalized to lowercase. `status` is `pending`, `confirmed`, or
+`rejected`. Pending revisions default to `decided_by: "agent"` (and reject any
+other value); confirmed and rejected revisions strictly require
+`decided_by: "human"`. Raw SQL, logs, free text, URLs, tokens, and PII are
+rejected by the strict validators. In `--demo` writes are refused with
+`status: "source_unavailable"`, `error: "demo_read_only"`, and `demo: true`.
+Outside `--demo`, writes require both a safe absolute `SYNAPSE_PLAYBOOK_DB` and
+the literal `SYNAPSE_PLAYBOOK_WRITE=1`; otherwise the tool returns
+`source_unavailable` with `demo: false`. On success it returns `status: "ok"`,
+`demo: false`, the stored `record` with its allocated `revision`, and the
+local-hint warning.
+
 ### `synapse_contract_analyze(sql_text, expected_sha256=None)`
 
 Pure local static analyzer for caller-supplied SQL text; it works even without
@@ -422,6 +476,8 @@ UNC/symlink/junction paths, and never return raw OS paths.
 | `SYNAPSE_OPERATIONAL_LOGS` | Additional opt-in gate for Shoplogix and SAP PM operational-log reads (`synapse_downtime_pm`). Requires `SYNAPSE_LIVE_SQL=1` as well. | unset (disabled) |
 | `SYNAPSE_MEMORY_DB` | Absolute filesystem path to the local append-only SQLite incident-memory store. Relative paths, `:memory:`, `file:` URIs, control characters, `..` traversal, UNC or device namespace paths, drive-relative paths, alternate data streams, and `?`/`#` characters are rejected. | unset (disabled) |
 | `SYNAPSE_MEMORY_WRITE` | Opt-in gate for incident-memory writes (`synapse_memory_record`; requires the literal `1`). Search stays read-only and never needs it. | unset (disabled) |
+| `SYNAPSE_PLAYBOOK_DB` | Absolute filesystem path to the local append-only SQLite routing-playbook store. Relative paths, `:memory:`, `file:` URIs, control characters, `..` traversal, UNC or device namespace paths, drive-relative paths, alternate data streams, and `?`/`#` characters are rejected. | unset (disabled) |
+| `SYNAPSE_PLAYBOOK_WRITE` | Opt-in gate for routing-playbook writes (`synapse_playbook_record`; requires the literal `1`). Search stays read-only and never needs it. | unset (disabled) |
 | `SYNAPSE_GRAPH_DB` | Absolute filesystem path to the local S5 Knowledge Graph snapshot: either an immutable generation `.sqlite` file or a `current.json` pointer manifest. Relative paths, `:memory:`, `file:` URIs, control characters, `..` traversal, UNC or device namespace paths, drive-relative paths, alternate data streams, and `?`/`#` characters are rejected. Reads are strictly read-only and never create files. | unset (disabled) |
 | `SYNAPSE_GRAPH_BUILD` | Opt-in gate for live Knowledge Graph builds via `python -B -m synapse_reader.kg_build` (requires the literal `1` in addition to `SYNAPSE_LIVE_SQL=1`). Demo builds do not need either live gate. | unset (disabled) |
 | `SYNAPSE_SERVER` | Synapse Serverless SQL server name. | Built-in endpoint (not exposed) |
@@ -472,6 +528,19 @@ UNC/symlink/junction paths, and never return raw OS paths.
   `source_unavailable` with `demo: false` and never falls back to demo data.
   Store I/O or integrity failures return a redacted `source_error` without
   leaking filesystem paths.
+- The local routing playbook is local-only and append-only: no Synapse writes,
+  no arbitrary SQL execution, and no raw SQL, logs, free text, URLs, tokens, or
+  PII in structured codes, bounded field identifiers, hashes, and opaque
+  references. Only the latest human-confirmed revision per route is returned;
+  a pending or rejected latest revision hides older confirmations. Routes are
+  local operational routing hints only, never prove live Synapse state, and
+  never authorize automatic SQL execution. `--demo` refuses playbook writes,
+  and non-demo writes require both `SYNAPSE_PLAYBOOK_DB` and the literal
+  `SYNAPSE_PLAYBOOK_WRITE=1`. Missing or invalid store configuration returns
+  `source_unavailable` with `demo: false`; store I/O or integrity failures
+  return a redacted `source_error`. Searches open the store read-only and never
+  create or initialize files; staleness reads the active graph hash read-only
+  and reports `unverified` when the graph is missing or unreadable.
 - Knowledge Graph reads are local and read-only: `SYNAPSE_GRAPH_DB` accepts
   only a validated absolute `.sqlite` generation or `current.json` pointer
   manifest, reads never create files, and responses never expose filesystem
@@ -517,6 +586,9 @@ $env:SYNAPSE_LIVE_SQL = "1"
 $env:SYNAPSE_OPERATIONAL_LOGS = "1"
 # Optional: point S5 Knowledge Graph tools at a built immutable snapshot
 # $env:SYNAPSE_GRAPH_DB = "C:\data\synapse-graph\current.json"
+# Optional: point S7 routing playbook tools at a local SQLite ledger
+# $env:SYNAPSE_PLAYBOOK_DB = "C:\data\synapse-playbook\playbook.db"
+# $env:SYNAPSE_PLAYBOOK_WRITE = "1"
 python -B -m synapse_reader
 ```
 

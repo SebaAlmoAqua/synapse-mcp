@@ -1,20 +1,23 @@
 """MCP stdio server exposing the read-only Synapse serverless catalog.
 
-Twenty-three bounded tools with no arbitrary SQL execution: four catalog
+Twenty-five bounded tools with no arbitrary SQL execution: four catalog
 metadata tools, four S1 SAP material/order/lot/product evidence tools, four S2
 MB51 movement, PT stock, RIM stock, and emitted-label evidence tools, four S3
 freshness, PT stock anomaly, emitted-label anomaly, and Shoplogix/SAP PM
 downtime diagnostics tools, the local static SQL contract analyzer, two S4
 structured incident-memory tools (search and append-only human-confirmed
-recording), and four S5 Knowledge Graph tools (status, search, neighbors, and
-impact traversal). Run with ``--demo`` for the deterministic synthetic catalog
-and in-memory demo graph. Live reads require the separate SYNAPSE_LIVE_SQL
-opt-in enforced by the adapter; view SQL reveal additionally requires
-SYNAPSE_REVEAL_SQL, Shoplogix/SAP PM operational diagnostics additionally
-require SYNAPSE_OPERATIONAL_LOGS, the local SQLite incident-memory store uses
-SYNAPSE_MEMORY_DB with writes gated by SYNAPSE_MEMORY_WRITE, and Knowledge
-Graph tools use SYNAPSE_GRAPH_DB as a read-only SQLite snapshot or
-current.json pointer manifest.
+recording), two S7 local routing-playbook tools (search and append-only
+human-confirmed recording), and four S5 Knowledge Graph tools (status, search,
+neighbors, and impact traversal). Run with ``--demo`` for the deterministic
+synthetic catalog and in-memory demo graph. Live reads require the separate
+SYNAPSE_LIVE_SQL opt-in enforced by the adapter; view SQL reveal additionally
+requires SYNAPSE_REVEAL_SQL, Shoplogix/SAP PM operational diagnostics
+additionally require SYNAPSE_OPERATIONAL_LOGS, the local SQLite
+incident-memory store uses SYNAPSE_MEMORY_DB with writes gated by
+SYNAPSE_MEMORY_WRITE, the local routing-playbook store uses SYNAPSE_PLAYBOOK_DB
+with writes gated by SYNAPSE_PLAYBOOK_WRITE, and Knowledge Graph tools use
+SYNAPSE_GRAPH_DB as a read-only SQLite snapshot or current.json pointer
+manifest.
 """
 
 from __future__ import annotations
@@ -50,6 +53,8 @@ from .contracts import (
     GraphValidationError,
     MemoryStoreError,
     MemoryValidationError,
+    PlaybookStoreError,
+    PlaybookValidationError,
     SourceUnavailable,
     SynapseQueryError,
     live_sql_allowed,
@@ -94,6 +99,16 @@ from .kg_query import (
     graph_status,
 )
 from .kg_traversal import graph_impact
+from .playbook import (
+    PLAYBOOK_WARNING,
+    current_graph_hash,
+    parse_record_request as parse_playbook_record_request,
+    parse_search_request as parse_playbook_search_request,
+    playbook_db_path,
+    playbook_write_allowed,
+    revision_to_dict as playbook_revision_to_dict,
+    search_demo_playbook,
+)
 from .master_trace import (
     DEFAULT_MATERIAL_WINDOW_DAYS,
     PRODUCT_360_MAX_DAYS,
@@ -146,13 +161,19 @@ INSTRUCTIONS = (
     "(latest human-confirmed revisions only; optional case history) and "
     "synapse_memory_record to append structured pending, confirmed, or "
     "rejected revisions (confirmed/rejected require decided_by='human'; raw "
-    "logs, free text, SQL, URLs, and tokens are rejected). There is no "
-    "arbitrary SQL execution, no unbounded query, and no user-identity or "
+    "logs, free text, SQL, URLs, and tokens are rejected). Use "
+    "synapse_playbook_search for local operational routing hints (latest "
+    "human-confirmed revisions only) and synapse_playbook_record to append "
+    "structured pending, confirmed, or rejected routes; routes never prove "
+    "live Synapse state and never authorize automatic SQL execution. There is "
+    "no arbitrary SQL execution, no unbounded query, and no user-identity or "
     "PII selection. Outside --demo, live reads require SYNAPSE_LIVE_SQL=1; "
     "Shoplogix and SAP PM downtime diagnostics additionally require "
     "SYNAPSE_OPERATIONAL_LOGS=1; incident memory reads require an absolute "
     "SYNAPSE_MEMORY_DB path and writes additionally require "
-    "SYNAPSE_MEMORY_WRITE=1. An unavailable source returns source_unavailable "
+    "SYNAPSE_MEMORY_WRITE=1; playbook reads require an absolute "
+    "SYNAPSE_PLAYBOOK_DB path and writes additionally require the literal "
+    "SYNAPSE_PLAYBOOK_WRITE=1. An unavailable source returns source_unavailable "
     "with demo=false and never falls back to the synthetic demo catalog."
 )
 
@@ -171,6 +192,15 @@ MEMORY_SOURCE_ERROR_WARNING = (
     "database path and file integrity."
 )
 MEMORY_DEMO_WRITE_WARNING = "Incident memory writes are disabled in --demo mode."
+PLAYBOOK_UNAVAILABLE_WARNING = (
+    "Playbook store is unavailable; set SYNAPSE_PLAYBOOK_DB to an absolute "
+    "SQLite path or run with --demo."
+)
+PLAYBOOK_SOURCE_ERROR_WARNING = (
+    "Playbook store could not be read safely; verify the configured database "
+    "path and file integrity."
+)
+PLAYBOOK_DEMO_WRITE_WARNING = "Playbook writes are disabled in --demo mode."
 
 
 # Advertise client types without coercing values before domain validation.
@@ -1322,6 +1352,161 @@ def build_server(
             "demo": False,
             "record": record_payload,
             "warning": INCIDENT_MEMORY_WARNING,
+        }
+
+    def playbook_search_unavailable() -> dict:
+        return {
+            "status": "source_unavailable",
+            "error": "source_unavailable",
+            "demo": False,
+            "items": [],
+            "truncated": False,
+            "warning": PLAYBOOK_UNAVAILABLE_WARNING,
+        }
+
+    def playbook_search_error() -> dict:
+        return {
+            "status": "source_error",
+            "error": "source_error",
+            "demo": False,
+            "items": [],
+            "truncated": False,
+            "warning": PLAYBOOK_SOURCE_ERROR_WARNING,
+        }
+
+    def playbook_record_unavailable() -> dict:
+        return {
+            "status": "source_unavailable",
+            "error": "source_unavailable",
+            "demo": False,
+            "warning": PLAYBOOK_UNAVAILABLE_WARNING,
+        }
+
+    def playbook_record_error() -> dict:
+        return {
+            "status": "source_error",
+            "error": "source_error",
+            "demo": False,
+            "warning": PLAYBOOK_SOURCE_ERROR_WARNING,
+        }
+
+    @server.tool(
+        description=(
+            "Search the local routing playbook for latest human-confirmed "
+            "route hints only. Routes are local hints only, never prove live "
+            "Synapse state, and never authorize SQL execution. Outside --demo "
+            "it requires SYNAPSE_PLAYBOOK_DB; missing or unreadable stores "
+            "never fall back to demo data."
+        )
+    )
+    def synapse_playbook_search(
+        term: _OptionalString = None,
+        context: _OptionalString = None,
+        route_kind: _OptionalString = None,
+        max_rows: _ToolInt = 50,
+    ) -> dict:
+        try:
+            request = parse_playbook_search_request(
+                term, context, route_kind, max_rows
+            )
+        except PlaybookValidationError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if bool(source.is_demo):
+            payload = dict(search_demo_playbook(request))
+            payload["demo"] = True
+            payload["warning"] = PLAYBOOK_WARNING
+            return payload
+        try:
+            db_path = playbook_db_path(environ)
+        except PlaybookValidationError:
+            return playbook_search_unavailable()
+        if db_path is None:
+            return playbook_search_unavailable()
+        try:
+            from .playbook_sqlite import search_playbook_readonly
+
+            payload = dict(
+                search_playbook_readonly(
+                    db_path,
+                    request,
+                    current_graph_hash=current_graph_hash(environ),
+                )
+            )
+        except PlaybookStoreError:
+            return playbook_search_error()
+        except Exception:
+            return playbook_search_error()
+        payload["demo"] = False
+        payload["warning"] = PLAYBOOK_WARNING
+        return payload
+
+    @server.tool(
+        description=(
+            "Append one local routing-playbook revision (pending, confirmed, "
+            "or rejected). Pending revisions use decided_by 'agent'; "
+            "confirmed and rejected revisions require decided_by='human'. Raw "
+            "SQL, logs, free text, URLs, and tokens are rejected. Writes are "
+            "refused in --demo and require SYNAPSE_PLAYBOOK_DB plus the "
+            "literal SYNAPSE_PLAYBOOK_WRITE=1; routes are local hints only "
+            "and never prove live Synapse state or authorize SQL execution."
+        )
+    )
+    def synapse_playbook_record(
+        route_key: _ToolString,
+        term_code: _ToolString,
+        context_code: _ToolString,
+        route_kind: _ToolString,
+        target_ref: _ToolString,
+        evidence_ref: _ToolString,
+        status: _ToolString = "pending",
+        target_field: _OptionalString = None,
+        verified_sql_sha256: _OptionalString = None,
+        verified_graph_hash: _OptionalString = None,
+        decided_by: _OptionalString = None,
+    ) -> dict:
+        try:
+            request = parse_playbook_record_request(
+                route_key,
+                term_code,
+                context_code,
+                route_kind,
+                target_ref,
+                evidence_ref,
+                status,
+                target_field,
+                verified_sql_sha256,
+                verified_graph_hash,
+                decided_by,
+            )
+        except PlaybookValidationError as exc:
+            return {"error": exc.code, "detail": str(exc)}
+        if bool(source.is_demo):
+            return {
+                "status": "source_unavailable",
+                "error": "demo_read_only",
+                "demo": True,
+                "warning": PLAYBOOK_DEMO_WRITE_WARNING,
+            }
+        try:
+            db_path = playbook_db_path(environ)
+        except PlaybookValidationError:
+            db_path = None
+        if db_path is None or not playbook_write_allowed(environ):
+            return playbook_record_unavailable()
+        try:
+            from .playbook_sqlite import record_playbook_revision
+
+            revision = record_playbook_revision(db_path, request)
+            record_payload = playbook_revision_to_dict(revision)
+        except PlaybookStoreError:
+            return playbook_record_error()
+        except Exception:
+            return playbook_record_error()
+        return {
+            "status": "ok",
+            "demo": False,
+            "record": record_payload,
+            "warning": PLAYBOOK_WARNING,
         }
 
     def graph_error(code: str, message: str, *, demo: bool) -> dict:

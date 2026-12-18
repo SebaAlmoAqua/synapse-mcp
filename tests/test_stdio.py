@@ -345,15 +345,39 @@ GRAPH_IMPACT = {
         },
     },
 }
+PLAYBOOK_SEARCH = {
+    "jsonrpc": "2.0",
+    "id": 27,
+    "method": "tools/call",
+    "params": {"name": "synapse_playbook_search", "arguments": {}},
+}
+PLAYBOOK_RECORD = {
+    "jsonrpc": "2.0",
+    "id": 28,
+    "method": "tools/call",
+    "params": {
+        "name": "synapse_playbook_record",
+        "arguments": {
+            "route_key": "material_id_column",
+            "term_code": "material_id",
+            "context_code": "catalog",
+            "route_kind": "view_column",
+            "target_ref": "synapse:view:IND.vMB51",
+            "evidence_ref": "synapse:contract:sha256",
+        },
+    },
+}
 
 
-def test_stdio_demo_server_lists_and_calls_all_twenty_three_tools():
+def test_stdio_demo_server_lists_and_calls_all_twenty_five_tools():
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(ROOT)}
     env.pop("SYNAPSE_LIVE_SQL", None)
     env.pop("SYNAPSE_OPERATIONAL_LOGS", None)
     env.pop("SYNAPSE_REVEAL_SQL", None)
     env.pop("SYNAPSE_MEMORY_DB", None)
     env.pop("SYNAPSE_MEMORY_WRITE", None)
+    env.pop("SYNAPSE_PLAYBOOK_DB", None)
+    env.pop("SYNAPSE_PLAYBOOK_WRITE", None)
     env.pop("SYNAPSE_GRAPH_DB", None)
     env.pop("SYNAPSE_GRAPH_BUILD", None)
     env.pop("SYNAPSE_SERVER", None)
@@ -398,12 +422,14 @@ def test_stdio_demo_server_lists_and_calls_all_twenty_three_tools():
             "synapse_downtime_pm",
             "synapse_memory_search",
             "synapse_memory_record",
+            "synapse_playbook_search",
+            "synapse_playbook_record",
             "synapse_graph_status",
             "synapse_graph_search",
             "synapse_graph_neighbors",
             "synapse_graph_impact",
         }
-        assert len(tools) == 23
+        assert len(tools) == 25
 
         fields = next(t for t in tools if t["name"] == "synapse_tables")["inputSchema"]["properties"]
         assert fields["page"]["type"] == "integer"
@@ -601,6 +627,20 @@ def test_stdio_demo_server_lists_and_calls_all_twenty_three_tools():
         assert "view:IND.vListaMateriales_OH08" in {
             node["node_id"] for node in graph_impact["nodes"]
         }
+
+        _send(process, PLAYBOOK_SEARCH)
+        playbook_search = _payload(_reply(process, 27))
+        assert playbook_search["status"] == "ok"
+        assert playbook_search["demo"] is True
+        assert playbook_search["warning"]
+        assert playbook_search["items"]
+        assert all(item["status"] == "confirmed" for item in playbook_search["items"])
+
+        _send(process, PLAYBOOK_RECORD)
+        playbook_record = _payload(_reply(process, 28))
+        assert playbook_record["status"] == "source_unavailable"
+        assert playbook_record["error"] == "demo_read_only"
+        assert playbook_record["demo"] is True
     finally:
         stderr = _cleanup(process)
         assert process.returncode == 0, stderr

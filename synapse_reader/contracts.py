@@ -18,6 +18,8 @@ SYNAPSE_REVEAL_SQL_ENV = "SYNAPSE_REVEAL_SQL"
 SYNAPSE_OPERATIONAL_LOGS_ENV = "SYNAPSE_OPERATIONAL_LOGS"
 SYNAPSE_MEMORY_DB_ENV = "SYNAPSE_MEMORY_DB"
 SYNAPSE_MEMORY_WRITE_ENV = "SYNAPSE_MEMORY_WRITE"
+SYNAPSE_PLAYBOOK_DB_ENV = "SYNAPSE_PLAYBOOK_DB"
+SYNAPSE_PLAYBOOK_WRITE_ENV = "SYNAPSE_PLAYBOOK_WRITE"
 SYNAPSE_GRAPH_DB_ENV = "SYNAPSE_GRAPH_DB"
 SYNAPSE_GRAPH_BUILD_ENV = "SYNAPSE_GRAPH_BUILD"
 SYNAPSE_SERVER_ENV = "SYNAPSE_SERVER"
@@ -127,6 +129,22 @@ class MemoryStoreError(RuntimeError):
         super().__init__(detail or code)
 
 
+class PlaybookValidationError(ValueError):
+    """Typed rejection for invalid local playbook input."""
+
+    def __init__(self, code: str = "invalid_request", detail: str = "") -> None:
+        self.code = code
+        super().__init__(detail or code)
+
+
+class PlaybookStoreError(RuntimeError):
+    """Redacted SQLite playbook store I/O or integrity failure."""
+
+    def __init__(self, code: str = "source_error", detail: str = "") -> None:
+        self.code = code
+        super().__init__(detail or code)
+
+
 class GraphValidationError(ValueError):
     """Typed rejection for invalid Knowledge Graph request or path parameters."""
 
@@ -178,6 +196,46 @@ class MemoryRevision:
     cause_code: str | None
     resolution_code: str | None
     decided_by: str | None
+    recorded_at: str
+
+
+@dataclass(frozen=True)
+class PlaybookSearchRequest:
+    term: str | None = None
+    context: str | None = None
+    route_kind: str | None = None
+    max_rows: int = 50
+
+
+@dataclass(frozen=True)
+class PlaybookRecordRequest:
+    route_key: str
+    term_code: str
+    context_code: str
+    route_kind: str
+    target_ref: str
+    evidence_ref: str
+    status: str = "pending"
+    target_field: str | None = None
+    verified_sql_sha256: str | None = None
+    verified_graph_hash: str | None = None
+    decided_by: str | None = None
+
+
+@dataclass(frozen=True)
+class PlaybookRevision:
+    route_key: str
+    revision: int
+    status: str
+    term_code: str
+    context_code: str
+    route_kind: str
+    target_ref: str
+    target_field: str | None
+    verified_sql_sha256: str | None
+    verified_graph_hash: str | None
+    evidence_ref: str
+    decided_by: str
     recorded_at: str
 
 
