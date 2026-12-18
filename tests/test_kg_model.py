@@ -15,7 +15,12 @@ from synapse_reader.contracts import (
 
 
 def test_constants_expose_documented_domain_contract():
-    assert m.SCHEMA_VERSION == "1.0"
+    assert m.SCHEMA_VERSION == "1.1"
+    assert m.READABLE_SCHEMA_VERSIONS == frozenset({"1.0", "1.1"})
+    assert m.FIELD_SOURCES == ("catalog_column", "sql_select")
+    assert m.MAX_FIELD_NAME_LENGTH == 128
+    assert m.MAX_OBJECT_FIELDS_PER_NODE > 0
+    assert m.MAX_GRAPH_OBJECT_FIELDS >= m.MAX_OBJECT_FIELDS_PER_NODE
     assert m.NODE_KINDS == ("schema", "table", "view", "domain_key", "incident_hint")
     assert m.EDGE_KINDS == (
         "belongs_to_schema",
@@ -50,8 +55,12 @@ def test_frozen_dataclasses_and_defaults():
     inputs = m.GraphInputs((TableSummary("BW", "T", "BASE TABLE"),))
     assert inputs.object_columns == () and inputs.view_definitions == ()
     assert inputs.incident_hints == () and inputs.source_mode == "live"
-    meta = m.GraphSnapshotMeta("1.0", "a" * 64, "2026-01-01T00:00:00Z", "demo", 1, 0, {}, {})
-    for value in (node, edge, columns, inputs, meta):
+    meta = m.GraphSnapshotMeta("1.1", "a" * 64, "2026-01-01T00:00:00Z", "demo", 1, 0, {}, {})
+    field = m.ObjectField(
+        "table:BW.T", "FechaProcesoLote", "catalog_column",
+        "fecha proceso lote fechaprocesolote",
+    )
+    for value in (node, edge, columns, inputs, meta, field):
         with pytest.raises(FrozenInstanceError):
             value.__setattr__("kind", "other")
     with pytest.raises(FrozenInstanceError):
@@ -139,6 +148,86 @@ def test_validate_graph_path_str_rejects_unsafe_values(raw):
 def test_validate_graph_path_str_accepts_absolute_path(tmp_path):
     target = tmp_path / "nested" / "graph.sqlite"
     assert m.validate_graph_path_str(str(target)) == target
+
+
+def test_field_name_sanitization_and_search_text_tokens():
+    assert m.field_search_text("FechaProcesoLote") == (
+        "fecha proceso lote fechaprocesolote"
+    )
+    assert m.field_search_text("Código SAP material") == (
+        "codigo sap material codigosapmaterial"
+    )
+    assert m.query_field_tokens("FechaProcesoLote") == ("fecha", "proceso", "lote")
+    assert m.query_field_tokens("fecha proceso lote") == ("fecha", "proceso", "lote")
+    assert m.query_field_tokens("Código material") == ("codigo", "material")
+    assert m.query_field_tokens("***") == ()
+    for valid in (
+        "FechaProcesoLote",
+        "Código SAP material",
+        "Número_de_lote",
+        "material-id",
+        "col 1",
+    ):
+        assert m.sanitize_field_name(valid) == valid
+    for invalid in (
+        "", "   ", "bad;drop", "x.y", "x'y", "[x]", "x\ny", "x\x00y",
+        "x" * 129, "-leading", "x,y", "x*y", None, 5,
+    ):
+        assert m.sanitize_field_name(invalid) is None
+
+
+def test_object_fields_are_deduplicated_ordered_and_capped(monkeypatch):
+    fields = (
+        m.ObjectField("table:BW.T", "material_id", "sql_select", ""),
+        m.ObjectField("table:BW.T", "material_id", "catalog_column", ""),
+        m.ObjectField("table:BW.T", "bad;drop", "catalog_column", ""),
+        m.ObjectField("table:BW.T", "Código", "catalog_column", ""),
+        m.ObjectField("table:BW.T", "Material_ID", "sql_select", ""),
+        m.ObjectField("table:BW.T", "id_usuario", "catalog_column", ""),
+        m.ObjectField("view:IND.vA", "Material_Id", "catalog_column", ""),
+    )
+    canonical = m.canonical_object_fields(fields)
+    pairs = [(field.node_id, field.field_name, field.field_source) for field in canonical]
+    assert pairs == [
+        ("table:BW.T", "Código", "catalog_column"),
+        ("table:BW.T", "material_id", "catalog_column"),
+        ("view:IND.vA", "Material_Id", "catalog_column"),
+    ]
+    assert canonical[1].search_text == m.field_search_text("material_id")
+
+    monkeypatch.setattr(m, "MAX_OBJECT_FIELDS_PER_NODE", 2)
+    monkeypatch.setattr(m, "MAX_GRAPH_OBJECT_FIELDS", 3)
+    bounded = m.canonical_object_fields(
+        tuple(
+            m.ObjectField("table:BW.T", f"field_{index}", "catalog_column", "")
+            for index in range(5)
+        )
+        + (
+            m.ObjectField("table:BW.U", "alpha", "catalog_column", ""),
+            m.ObjectField("table:BW.U", "beta", "catalog_column", ""),
+        )
+    )
+    names = [(field.node_id, field.field_name) for field in bounded]
+    assert names == [
+        ("table:BW.T", "field_0"),
+        ("table:BW.T", "field_1"),
+        ("table:BW.U", "alpha"),
+    ]
+
+
+def test_canonical_graph_hash_changes_with_fields_and_is_order_independent():
+    node = m.GraphNode("table:BW.T", "table", "T", "BW", "table")
+    edge = m.GraphEdge("table:BW.T", "schema:BW", "belongs_to_schema", "exact", "")
+    field_a = m.ObjectField("table:BW.T", "FechaProcesoLote", "catalog_column", "")
+    field_b = m.ObjectField("table:BW.T", "CódigoPlanta", "sql_select", "")
+    base_hash = m.canonical_graph_hash((node,), (edge,))
+    assert base_hash == m.canonical_graph_hash((node,), (edge,), ())
+    with_fields = m.canonical_graph_hash((node,), (edge,), (field_a, field_b))
+    assert with_fields == m.canonical_graph_hash(
+        (node,), (edge,), (field_b, field_a)
+    )
+    assert with_fields != base_hash
+    assert m.canonical_graph_hash((node,), (edge,), (field_a,)) != with_fields
 
 
 def test_memory_revision_can_be_stored_in_graph_inputs():

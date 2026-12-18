@@ -18,7 +18,9 @@ from .kg_model import (
     GraphEdge,
     GraphNode,
     GraphSnapshotMeta,
-    SCHEMA_VERSION,
+    ObjectField,
+    READABLE_SCHEMA_VERSIONS,
+    canonical_object_fields,
     validate_graph_path_str,
 )
 
@@ -26,6 +28,7 @@ MAX_MANIFEST_BYTES = 64 * 1024
 _BASE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _DB_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.sqlite$")
 _REQUIRED_TABLES = frozenset({"kg_meta", "kg_nodes", "kg_edges", "kg_nodes_fts"})
+_FIELD_TABLES = frozenset({"kg_object_fields", "kg_object_fields_fts"})
 
 _SCHEMA = """
 CREATE TABLE kg_meta (
@@ -51,10 +54,22 @@ CREATE TABLE kg_edges (
 CREATE VIRTUAL TABLE kg_nodes_fts USING fts5(
     node_id UNINDEXED, kind UNINDEXED, name, schema_name, summary
 );
+CREATE TABLE kg_object_fields (
+    node_id TEXT NOT NULL,
+    field_name TEXT NOT NULL,
+    field_source TEXT NOT NULL,
+    search_text TEXT NOT NULL,
+    PRIMARY KEY (node_id, field_name)
+) WITHOUT ROWID;
+CREATE VIRTUAL TABLE kg_object_fields_fts USING fts5(
+    node_id UNINDEXED, field_name, field_source UNINDEXED, search_text,
+    tokenize='unicode61 remove_diacritics 2'
+);
 CREATE INDEX kg_nodes_kind_name ON kg_nodes(kind, name);
 CREATE INDEX kg_nodes_schema_kind ON kg_nodes(schema_name, kind);
 CREATE INDEX kg_edges_target_kind ON kg_edges(target_id, kind);
 CREATE INDEX kg_edges_source_kind ON kg_edges(source_id, kind);
+CREATE INDEX kg_object_fields_source ON kg_object_fields(field_source);
 """
 
 
@@ -132,12 +147,19 @@ def write_graph_snapshot(
     nodes: Sequence[GraphNode],
     edges: Sequence[GraphEdge],
     meta: GraphSnapshotMeta,
+    fields: Sequence[ObjectField] = (),
     *,
     base_name: str = "synapse-graph",
 ) -> tuple[Path, Path]:
     """Write one immutable SQLite generation and atomically publish its manifest."""
     message = "Knowledge graph store is unwritable"
     if not isinstance(base_name, str) or _BASE_NAME_RE.fullmatch(base_name) is None:
+        raise GraphStoreError("source_error", message)
+    if (
+        not isinstance(meta, GraphSnapshotMeta)
+        or not isinstance(meta.schema_version, str)
+        or meta.schema_version not in READABLE_SCHEMA_VERSIONS
+    ):
         raise GraphStoreError("source_error", message)
     temp_paths: list[Path] = []
     try:
@@ -203,6 +225,31 @@ def write_graph_snapshot(
                 "SELECT node_id, kind, name, COALESCE(schema_name, ''), summary "
                 "FROM kg_nodes ORDER BY node_id"
             )
+            allowed_node_ids = frozenset(node.node_id for node in nodes)
+            canonical_fields = canonical_object_fields(
+                fields, allowed_node_ids=allowed_node_ids
+            )
+            field_rows = [
+                (
+                    field.node_id,
+                    field.field_name,
+                    field.field_source,
+                    field.search_text,
+                )
+                for field in canonical_fields
+            ]
+            db.executemany(
+                "INSERT INTO kg_object_fields "
+                "(node_id, field_name, field_source, search_text) "
+                "VALUES (?, ?, ?, ?)",
+                field_rows,
+            )
+            db.executemany(
+                "INSERT INTO kg_object_fields_fts "
+                "(node_id, field_name, field_source, search_text) "
+                "VALUES (?, ?, ?, ?)",
+                field_rows,
+            )
             db.execute("COMMIT")
 
         _cleanup([path for path in temp_paths if path != temp_sqlite and path != temp_manifest])
@@ -250,7 +297,11 @@ def _read_manifest(manifest_path: Path, message: str) -> dict[str, Any]:
         raise
     except (OSError, UnicodeError, ValueError):
         raise GraphStoreError("source_error", message) from None
-    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("schema_version"), str)
+        or data.get("schema_version") not in READABLE_SCHEMA_VERSIONS
+    ):
         raise GraphStoreError("source_error", message)
     if not _valid_db_filename(data.get("db_file")):
         raise GraphStoreError("source_error", message)
@@ -321,9 +372,14 @@ def open_graph_readonly(
             if not _REQUIRED_TABLES <= present:
                 raise GraphStoreError("source_error", message)
             meta = _read_meta(db)
-            if meta.get("schema_version") != SCHEMA_VERSION:
+            version = meta.get("schema_version")
+            if not isinstance(version, str) or version not in READABLE_SCHEMA_VERSIONS:
+                raise GraphStoreError("source_error", message)
+            if version == "1.1" and not _FIELD_TABLES <= present:
                 raise GraphStoreError("source_error", message)
             if manifest is not None:
+                if manifest.get("schema_version") != version:
+                    raise GraphStoreError("source_error", message)
                 expected_hash = manifest.get("graph_hash")
                 if expected_hash is not None and meta.get("graph_hash") != expected_hash:
                     raise GraphStoreError("source_error", message)

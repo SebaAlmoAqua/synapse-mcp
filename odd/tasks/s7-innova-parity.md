@@ -6,7 +6,7 @@ Goal: bring the Synapse MCP static SQL analyzer and local metadata tools to pari
 - Slice C: Knowledge Graph field indexing (column-level nodes/edges derived from existing catalog metadata and view SQL), keeping graph reads local, read-only, and bounded.
 
 Scope: local `feat/innova-parity` branch in `C:\Users\SEBASTIAN.ALMONACID\Desktop\Synapse MCP`. No branch switch, push, merge, live Azure/Synapse SQL, T3 MCP registration, or edits to `Desktop\Flujo Materiales` or `Desktop\Innova MCP` (reference read-only).
-Authorization: the user explicitly requested implementing all three slices with strict TDD; Slice A and Slice B are completed and Slice C remains for a later delegated slice.
+Authorization: the user explicitly requested implementing all three slices with strict TDD; Slices A, B, and C are completed locally on `feat/innova-parity`.
 Methodology: TDD + Ponytail vertical slice (behavioral RED tests first, minimal GREEN implementation, refactor with tests green).
 
 - [x] A0 Explore tokenizer call sites (`extract_sql_references`, `inventory_labels.analyze_sql_contract`, `format_view_definition`) and reference design in Innova MCP `report_engine.py` (read-only).
@@ -16,7 +16,7 @@ Methodology: TDD + Ponytail vertical slice (behavioral RED tests first, minimal 
 - [x] A4 README updated for fail-closed tokenization and `output_columns` contract.
 - [x] A5 Slice A verification: full suite `1044 passed`, `git diff --check` clean, only authorized paths changed; local commit `fix(analyzer): fail closed on unterminated SQL tokens`.
 - [x] B Slice B: persistent local playbook module/store with human-confirmed revisions, validation, local-only gates, tests, README, and local commit.
-- [ ] C Slice C: Knowledge Graph field/column indexing, bounded graph queries/traversal updates, tests, README, and local commit.
+- [x] C Slice C: Knowledge Graph field/column indexing, CamelCase/diacritic field FTS search, backward-compatible schema 1.1/1.0 reads, bounded `matched_fields`/`field_count`, tests, README, and local commit.
 
 ## Slice A evidence
 
@@ -97,3 +97,71 @@ staleness is keyed off the active Knowledge Graph `graph_hash` read-only and
 becomes `unverified` on missing/unreadable graph state; routes remain local
 hints only and never authorize SQL execution. Still no live SQL, push, merge,
 or T3 MCP registration.
+
+## Slice C evidence
+
+Scope: local schema 1.1 object-field indexing and CamelCase/diacritic FTS5
+search for the Synapse Knowledge Graph, with backward-compatible reads of
+legacy 1.0 snapshots. No live SQL, branch switch, push, merge, or edits outside
+this repository.
+
+RED (before production changes):
+- `python -B -m pytest -q -p no:cacheprovider tests/test_kg_model.py tests/test_kg_sqlite.py tests/test_kg_build.py tests/test_kg_query.py tests/test_kg_sql_loader.py`
+  -> `26 failed, 121 passed in 5.15s` (missing `ObjectField`, field helpers,
+  schema 1.1, field tables/FTS, `build_object_fields`, `matched_fields`,
+  `field_count`, and legacy-schema expectations).
+
+GREEN:
+- `python -B -m pytest -q -p no:cacheprovider tests/test_kg_model.py tests/test_kg_sqlite.py tests/test_kg_build.py tests/test_kg_query.py tests/test_kg_sql_loader.py tests/test_server.py tests/test_stdio.py`
+  -> `338 passed in 16.83s`.
+- `python -B -m pytest -q -p no:cacheprovider`
+  -> `1237 passed in 26.85s` (previous baseline `1218 passed`; 19 net new
+  tests, all prior tests passing).
+
+Files changed:
+- `synapse_reader/kg_model.py`
+- `synapse_reader/kg_sqlite.py`
+- `synapse_reader/kg_build.py`
+- `synapse_reader/kg_query.py`
+- `synapse_reader/server.py`
+- `synapse_reader/demo.py`
+- `tests/test_kg_model.py`
+- `tests/test_kg_sqlite.py`
+- `tests/test_kg_build.py`
+- `tests/test_kg_query.py`
+- `tests/test_kg_sql_loader.py`
+- `tests/test_server.py`
+- `tests/test_stdio.py`
+- `README.md`
+- `odd/tasks/s7-innova-parity.md`
+
+Checks:
+- `git diff --check` -> clean.
+- `git status --short` -> only authorized paths.
+
+Commit: `feat(kg): index table and view fields with camel-case FTS search` on
+`feat/innova-parity`.
+Rollback: revert that local commit; Slice C changes are isolated to the files
+above. Existing 1.0 snapshots remain readable before and after; schema 1.1
+snapshots regenerate their immutable generation file when rebuilt.
+Decisions and limits: `SCHEMA_VERSION = "1.1"`; readable versions are `1.0`
+and `1.1` (unknown versions rejected, 1.1 requires both field tables). New
+snapshots always create `kg_object_fields` and `kg_object_fields_fts`
+(`tokenize='unicode61 remove_diacritics 2'`). Field sources are the closed set
+`catalog_column` (catalog columns) and `sql_select` (CREATE VIEW/SELECT
+projection names resolved through `extract_select_columns` after safely
+stripping a CREATE VIEW header). Field names are sanitized single-line
+display names (bounded to 128 chars, letters/digits/underscore/space/hyphen,
+no SQL punctuation or control chars), sensitive/user-identity columns are
+filtered by the shared `_is_sensitive_column`/`is_sensitive_field_name` rule,
+and no raw SQL is stored. Fields deduplicate per `(node_id, field_name)` with
+`catalog_column` preferred over `sql_select`, sort deterministically, and are
+capped at 64 per node and 5000 per snapshot. Indexed fields participate in
+`canonical_graph_hash` (optional parameter preserving two-argument callers and
+the legacy hash for empty fields), so field changes produce a new generation
+and playbook staleness. Search adds `matched_fields` (`{name, source}`, max 10
+per node, deterministic source/name order) OR-ed with existing node matching;
+legacy 1.0 snapshots report `field_count: 0` and `matched_fields: []`. Demo
+catalog adds deterministic synthetic `FechaProcesoLote` and `CódigoPlanta`
+columns on `IND.vZPR_CONSULTA_ETIQ_N` for demo field searches. No live SQL,
+push, merge, or T3 MCP registration.

@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +26,25 @@ from .contracts import (
 )
 from .incident_memory import validate_store_path_str
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
+READABLE_SCHEMA_VERSIONS = frozenset({"1.0", "1.1"})
+FIELD_SOURCES = ("catalog_column", "sql_select")
+MAX_FIELD_NAME_LENGTH = 128
+MAX_OBJECT_FIELDS_PER_NODE = 64
+MAX_GRAPH_OBJECT_FIELDS = 5000
+SENSITIVE_FIELD_NAMES = frozenset(
+    {
+        "id_usuario",
+        "usuario",
+        "nombre_usuario",
+        "ernam",
+        "aenam",
+        "mcname1",
+        "mcstreet",
+        "namelist",
+        "user4",
+    }
+)
 NODE_KINDS = ("schema", "table", "view", "domain_key", "incident_hint")
 EDGE_KINDS = (
     "belongs_to_schema",
@@ -65,6 +85,131 @@ class GraphEdge:
     kind: str
     confidence: str = "exact"
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class ObjectField:
+    node_id: str
+    field_name: str
+    field_source: str
+    search_text: str = ""
+
+
+def is_sensitive_field_name(name: object) -> bool:
+    """True for user-identity or address fields that must never be indexed."""
+    if not isinstance(name, str):
+        return False
+    lowered = name.strip().casefold()
+    return lowered in SENSITIVE_FIELD_NAMES or lowered.startswith("addr")
+
+
+def sanitize_field_name(raw: object) -> str | None:
+    """Return a bounded, single-line safe display field name or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.replace("\u00a0", " ").strip()
+    if not cleaned or len(cleaned) > MAX_FIELD_NAME_LENGTH:
+        return None
+    if not (cleaned[0].isalnum() or cleaned[0] == "_"):
+        return None
+    for ch in cleaned:
+        if ch in " _-":
+            continue
+        if ch.isalnum():
+            continue
+        return None
+    return cleaned
+
+
+def _normalized_field_tokens(value: object) -> tuple[str, ...]:
+    if not isinstance(value, str):
+        return ()
+    decomposed = unicodedata.normalize("NFKD", value)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", stripped)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for token in re.findall(r"[A-Za-z0-9]+", spaced):
+        lowered = token.casefold()
+        if lowered not in seen:
+            seen.add(lowered)
+            tokens.append(lowered)
+    return tuple(tokens)
+
+
+def field_search_text(field_name: object) -> str:
+    """Return deterministic diacritic-free split and compact search tokens."""
+    tokens = _normalized_field_tokens(field_name)
+    if not tokens:
+        return ""
+    compact = "".join(tokens)
+    ordered = list(tokens)
+    if compact not in tokens:
+        ordered.append(compact)
+    return " ".join(ordered)
+
+
+def query_field_tokens(query: object) -> tuple[str, ...]:
+    """Tokenize a caller query for CamelCase and diacritic-insensitive fields."""
+    return _normalized_field_tokens(query)
+
+
+def canonical_object_fields(
+    fields: Sequence[object],
+    *,
+    allowed_node_ids: frozenset[str] | None = None,
+) -> tuple[ObjectField, ...]:
+    """Validate, deduplicate, order, and bound indexed object fields."""
+    chosen: dict[tuple[str, str], ObjectField] = {}
+    source_rank = {source: index for index, source in enumerate(FIELD_SOURCES)}
+    for field in fields:
+        if not isinstance(field, ObjectField):
+            continue
+        if not isinstance(field.node_id, str):
+            continue
+        node_id = field.node_id.strip()
+        if not node_id or len(node_id) > 180:
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in node_id):
+            continue
+        if allowed_node_ids is not None and node_id not in allowed_node_ids:
+            continue
+        source = field.field_source
+        if not isinstance(source, str) or source not in source_rank:
+            continue
+        name = sanitize_field_name(field.field_name)
+        if name is None or is_sensitive_field_name(name):
+            continue
+        record = ObjectField(
+            node_id, name, source, field_search_text(name)
+        )
+        key = (node_id, name.casefold())
+        existing = chosen.get(key)
+        if existing is None or (
+            (source_rank[source], name)
+            < (source_rank[existing.field_source], existing.field_name)
+        ):
+            chosen[key] = record
+    ordered = sorted(
+        chosen.values(),
+        key=lambda item: (
+            item.node_id,
+            item.field_name.casefold(),
+            item.field_name,
+            source_rank[item.field_source],
+        ),
+    )
+    bounded: list[ObjectField] = []
+    per_node: dict[str, int] = {}
+    for field in ordered:
+        if len(bounded) >= MAX_GRAPH_OBJECT_FIELDS:
+            break
+        if per_node.get(field.node_id, 0) >= MAX_OBJECT_FIELDS_PER_NODE:
+            continue
+        per_node[field.node_id] = per_node.get(field.node_id, 0) + 1
+        bounded.append(field)
+    return tuple(bounded)
 
 
 @dataclass(frozen=True)
@@ -140,9 +285,11 @@ def graph_db_path(environ: Mapping[str, str] | None = None) -> Path | None:
 
 
 def canonical_graph_hash(
-    nodes: Sequence[GraphNode], edges: Sequence[GraphEdge]
+    nodes: Sequence[GraphNode],
+    edges: Sequence[GraphEdge],
+    fields: Sequence[ObjectField] = (),
 ) -> str:
-    """Deterministic SHA-256 digest over canonically ordered nodes and edges."""
+    """Deterministic SHA-256 digest over canonically ordered graph data."""
     node_payload = [
         {
             "node_id": node.node_id,
@@ -168,8 +315,20 @@ def canonical_graph_hash(
             edges, key=lambda item: (item.source_id, item.target_id, item.kind)
         )
     ]
+    field_payload = [
+        {
+            "node_id": field.node_id,
+            "field_name": field.field_name,
+            "field_source": field.field_source,
+            "search_text": field.search_text,
+        }
+        for field in canonical_object_fields(fields)
+    ]
+    payload: dict[str, object] = {"edges": edge_payload, "nodes": node_payload}
+    if field_payload:
+        payload["fields"] = field_payload
     encoded = json.dumps(
-        {"edges": edge_payload, "nodes": node_payload},
+        payload,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,

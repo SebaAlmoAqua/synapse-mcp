@@ -1534,8 +1534,9 @@ def build_server(
     @server.tool(
         description=(
             "Report the local Knowledge Graph snapshot status, mode, schema "
-            "version, graph hash, and node/edge kind counts without exposing "
-            "filesystem paths. Read-only; never creates store files."
+            "version, graph hash, field count, and node/edge kind counts "
+            "without exposing filesystem paths. Read-only; never creates store "
+            "files."
         )
     )
     def synapse_graph_status() -> dict:
@@ -1564,8 +1565,9 @@ def build_server(
     @server.tool(
         description=(
             "Search the local Knowledge Graph snapshot for nodes by exact "
-            "node_id/name boost and safe FTS5/substring matching, with "
-            "optional kind and schema filters and bounded pagination."
+            "node_id/name boost and safe FTS5/substring plus indexed field "
+            "matching (CamelCase and diacritic-insensitive matched_fields), "
+            "with optional kind and schema filters and bounded pagination."
         )
     )
     def synapse_graph_search(

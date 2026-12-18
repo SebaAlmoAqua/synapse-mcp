@@ -314,8 +314,10 @@ def test_build_is_deterministic_and_order_independent():
     assert nodes_a == nodes_b
     assert edges_a == edges_b
     assert meta_a == meta_b
-    assert meta_a.graph_hash == model.canonical_graph_hash(nodes_a, edges_a)
-    assert meta_a.schema_version == "1.0"
+    fields_a = builder.build_object_fields(first_inputs)
+    assert fields_a == builder.build_object_fields(second_inputs)
+    assert meta_a.graph_hash == model.canonical_graph_hash(nodes_a, edges_a, fields_a)
+    assert meta_a.schema_version == "1.1"
     assert meta_a.built_at == STAMP
     assert meta_a.source_mode == "live"
     assert [node.node_id for node in nodes_a] == sorted(node.node_id for node in nodes_a)
@@ -360,6 +362,176 @@ def test_demo_inputs_and_cli_end_to_end(tmp_path, capsys, monkeypatch):
         assert path.name == payload["sqlite_file"].split("\\")[-1].split("/")[-1]
         assert opened_meta["source_mode"] == "demo"
         assert con.execute("SELECT COUNT(*) FROM kg_nodes").fetchone()[0] == meta.node_count
+        assert con.execute("SELECT COUNT(*) FROM kg_object_fields").fetchone()[0] > 0
+
+
+def test_build_object_fields_indexes_catalog_columns_and_skips_sensitive():
+    inputs = base_inputs()
+    fields = builder.build_object_fields(inputs)
+    by_key = {(field.node_id, field.field_name): field for field in fields}
+    base_node = "table:IND.BaseTable"
+    assert (base_node, "Código SAP material") in by_key
+    assert (base_node, "Número_de_lote") in by_key
+    assert (base_node, "Almacén") in by_key
+    assert (base_node, "material_id") in by_key
+    for secret in ("id_usuario", "Nombre_Usuario", "Addr1", "Ernam", "McName1", "User4"):
+        assert (base_node, secret) not in by_key
+    for field in fields:
+        assert field.node_id != "table:dbo.Hidden"
+        if field.node_id == base_node:
+            assert field.field_source == "catalog_column"
+            assert field.search_text == model.field_search_text(field.field_name)
+    assert [field for field in fields] == sorted(
+        fields,
+        key=lambda field: (field.node_id, field.field_name.casefold(), field.field_name),
+    )
+
+
+def test_build_object_fields_indexes_view_sql_and_skips_wildcards_sensitive():
+    objects = (
+        TableSummary("IND", "Base", "BASE TABLE"),
+        TableSummary("IND", "vReport", "VIEW"),
+        TableSummary("IND", "vNoSql", "VIEW"),
+    )
+    view_definitions = (
+        ViewDefinition(
+            "IND", "vReport", "VIEW",
+            "CREATE VIEW [IND].[vReport] AS "
+            "SELECT b.material_id AS [CodigoMaterial], "
+            "b.codigo_material AS [Codigo SAP material], "
+            "b.id_usuario AS [id_usuario], *, b.cantidad + 1 "
+            "FROM [IND].[Base] AS b",
+        ),
+        ViewDefinition("IND", "vNoSql", "VIEW", None),
+        ViewDefinition("IND", "vHidden", "VIEW", "SELECT x.foo AS HiddenField FROM [dbo].[Hidden] x"),
+    )
+    inputs = model.GraphInputs(
+        objects, (), view_definitions, (), "live"
+    )
+    fields = builder.build_object_fields(inputs)
+    pairs = {
+        (field.node_id, field.field_name, field.field_source) for field in fields
+    }
+    assert pairs == {
+        ("view:IND.vReport", "CodigoMaterial", "sql_select"),
+        ("view:IND.vReport", "Codigo SAP material", "sql_select"),
+    }
+    encoded = repr(fields)
+    for forbidden in ("id_usuario", "HiddenField", "cantidad", "*"):
+        assert forbidden not in encoded
+
+
+def test_build_object_fields_prefers_catalog_column_source_and_skips_unsafe():
+    objects = (
+        TableSummary("IND", "vReport", "VIEW"),
+        TableSummary("IND", "Wide", "BASE TABLE"),
+    )
+    object_columns = (
+        model.ObjectColumns(
+            "IND", "vReport", (col(1, "CodigoMaterial"), col(2, "material_id")),
+        ),
+        model.ObjectColumns(
+            "IND", "Wide",
+            (
+                col(1, "bad;drop"),
+                col(2, "[bracketed]"),
+                col(3, "with.dot"),
+                col(4, "line\nbreak"),
+                col(5, "a" * 200),
+                col(6, "CampoValido"),
+                col(7, "id_usuario"),
+            ),
+        ),
+    )
+    view_definitions = (
+        ViewDefinition(
+            "IND", "vReport", "VIEW",
+            "CREATE VIEW [IND].[vReport] AS "
+            "SELECT x.otro AS CodigoMaterial, x.material_id AS material_id "
+            "FROM [IND].[Base] AS x",
+        ),
+    )
+    inputs = model.GraphInputs(objects, object_columns, view_definitions, (), "live")
+    fields = builder.build_object_fields(inputs)
+    pairs = {
+        (field.node_id, field.field_name, field.field_source) for field in fields
+    }
+    assert pairs == {
+        ("view:IND.vReport", "CodigoMaterial", "catalog_column"),
+        ("view:IND.vReport", "material_id", "catalog_column"),
+        ("table:IND.Wide", "CampoValido", "catalog_column"),
+    }
+
+
+def test_build_object_fields_caps_per_node_and_total(monkeypatch):
+    objects = (
+        TableSummary("BW", "Wide", "BASE TABLE"),
+        TableSummary("IND", "Other", "BASE TABLE"),
+    )
+    object_columns = (
+        model.ObjectColumns(
+            "BW", "Wide",
+            tuple(col(index + 1, f"field_{index}") for index in range(5)),
+        ),
+        model.ObjectColumns("IND", "Other", (col(1, "alpha"), col(2, "beta"))),
+    )
+    monkeypatch.setattr(model, "MAX_OBJECT_FIELDS_PER_NODE", 2)
+    monkeypatch.setattr(model, "MAX_GRAPH_OBJECT_FIELDS", 3)
+    fields = builder.build_object_fields(
+        model.GraphInputs(objects, object_columns, (), (), "live")
+    )
+    assert [(field.node_id, field.field_name) for field in fields] == [
+        ("table:BW.Wide", "field_0"),
+        ("table:BW.Wide", "field_1"),
+        ("table:IND.Other", "alpha"),
+    ]
+
+
+def test_build_meta_hash_changes_when_only_view_sql_fields_change():
+    objects = (
+        TableSummary("IND", "Base", "BASE TABLE"),
+        TableSummary("IND", "vReport", "VIEW"),
+    )
+
+    def inputs_with_alias(alias):
+        return model.GraphInputs(
+            objects,
+            (),
+            (
+                ViewDefinition(
+                    "IND", "vReport", "VIEW",
+                    "CREATE VIEW [IND].[vReport] AS "
+                    f"SELECT b.material_id AS {alias} FROM [IND].[Base] AS b",
+                ),
+            ),
+            (),
+            "live",
+        )
+
+    inputs_a = inputs_with_alias("CampoUno")
+    inputs_b = inputs_with_alias("CampoDos")
+    nodes_a, edges_a, meta_a = builder.build_graph(inputs_a, built_at=STAMP)
+    nodes_b, edges_b, meta_b = builder.build_graph(inputs_b, built_at=STAMP)
+    assert nodes_a == nodes_b
+    assert edges_a == edges_b
+    fields_a = builder.build_object_fields(inputs_a)
+    fields_b = builder.build_object_fields(inputs_b)
+    assert fields_a != fields_b
+    assert meta_a.graph_hash == model.canonical_graph_hash(nodes_a, edges_a, fields_a)
+    assert meta_a.graph_hash != meta_b.graph_hash
+
+
+def test_demo_fields_are_deterministic_with_camelcase_and_diacritics():
+    inputs = builder.build_demo_graph_inputs()
+    fields = builder.build_object_fields(inputs)
+    assert fields == builder.build_object_fields(inputs)
+    view_fields = {
+        (field.field_name, field.field_source)
+        for field in fields
+        if field.node_id == "view:IND.vZPR_CONSULTA_ETIQ_N"
+    }
+    assert ("FechaProcesoLote", "catalog_column") in view_fields
+    assert ("CódigoPlanta", "catalog_column") in view_fields
 
 
 def test_cli_live_rejects_missing_env_gates_without_touching_disk(

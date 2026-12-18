@@ -73,20 +73,24 @@ flowchart LR
 - `synapse_reader/playbook_sqlite.py`: local Windows-safe, append-only SQLite
   routing-playbook ledger with read-only latest-confirmed search, atomic
   revision allocation, and integrity guards. Never connects to Synapse.
-- `synapse_reader/kg_model.py`: pure Knowledge Graph node/edge domain types,
-  canonical node IDs, deterministic graph hashing, and path-confined graph
-  helpers. No I/O.
+- `synapse_reader/kg_model.py`: pure Knowledge Graph node/edge/object-field
+  domain types, canonical node IDs, field-name sanitization and CamelCase/
+  diacritic search tokens, deterministic graph hashing, path-confined graph
+  helpers, and field caps. No I/O.
 - `synapse_reader/kg_sqlite.py`: Windows-safe immutable-generation SQLite
-  Knowledge Graph writer and strictly read-only, path-confined reader. Never
-  creates files on read.
+  Knowledge Graph writer and strictly read-only, path-confined reader (schema
+  1.1 with `kg_object_fields` and diacritic-insensitive FTS5; reads legacy
+  1.0 snapshots without field tables). Never modifies, migrates, or creates
+  files on read.
 - `synapse_reader/kg_build.py`: pure multi-signal graph builder (schemas,
   catalog objects, view SQL/naming lineage, canonical join keys, confirmed S4
-  incident hints) and gated `kg_build` CLI.
+  incident hints), bounded object-field indexing from catalog columns and view
+  SQL projection names, and gated `kg_build` CLI.
 - `synapse_reader/kg_sql_loader.py`: catalog-only metadata loader for graph
   builds; read-only and never queries business data.
 - `synapse_reader/kg_query.py`: pure read-only Knowledge Graph status, search,
-  and neighbor queries with a cached in-memory demo graph and safe FTS5 query
-  construction.
+  and neighbor queries with a cached in-memory demo graph, safe FTS5 query
+  construction, and bounded field-name matching (`matched_fields`).
 - `synapse_reader/kg_traversal.py`: bounded, cycle-safe, hub-gated reverse
   blast radius, forward lineage, and shortest-path traversal with confirmed
   incident-hint attachment.
@@ -384,8 +388,11 @@ Returns `read_only_safe`, `serverless_safe`, `output_columns`, and `findings`.
 ### `synapse_graph_status()`
 
 Reports the local Knowledge Graph snapshot status: `mode` (`demo` or `live`),
-`schema_version`, `graph_hash`, `built_at`, `source_mode`, `node_count`,
-`edge_count`, and `counts_by_node_kind` / `counts_by_edge_kind`. In `--demo` it
+`schema_version` (`1.1` for new builds; legacy `1.0` snapshots remain
+readable), `graph_hash`, `built_at`, `source_mode`, `node_count`,
+`edge_count`, `field_count` (`0` for legacy `1.0` snapshots and snapshots
+without indexed fields), and `counts_by_node_kind` / `counts_by_edge_kind`.
+Field values and SQL text are never returned. In `--demo` it
 uses the in-memory deterministic graph and never touches the filesystem. In
 live mode, an unset `SYNAPSE_GRAPH_DB` returns `status: "not_configured"` with
 `configured: false`, `built: false`; a configured path that does not exist
@@ -408,9 +415,15 @@ reporting. User input is tokenized and quoted before any FTS5 `MATCH` call so
 operators (`OR`, `NOT`, `NEAR`, `*`, quotes, parentheses, colons) cannot cause
 SQLite syntax errors or injection; punctuation-heavy or hyphenated queries such
 as `OH08-1` fall back cleanly to parameterized case-insensitive substring
-matching. Returns `status` (`ok`, `no_matching_evidence`, `not_configured`, or
+matching. matching with bounded tokenized field-name matching. Matches from
+`kg_object_fields_fts` (CamelCase-split and diacritic-insensitive tokens;
+`unicode61 remove_diacritics 2`) are OR-ed with node name/summary matching.
+Returns `status` (`ok`, `no_matching_evidence`, `not_configured`, or
 `not_built`), `items` with `node_id`, `kind`, `name`, `schema_name`, `summary`,
-and `attributes`, plus `truncated`.
+`attributes`, and `matched_fields` (deduplicated `{name, source}` entries,
+where `source` is `catalog_column` or `sql_select`, capped at 10 per node;
+empty when only node metadata matched, and always empty for legacy `1.0`
+snapshots), plus `truncated`.
 
 ### `synapse_graph_neighbors(node_id, direction="both", edge_kind=None, max_rows=50)`
 
@@ -462,7 +475,16 @@ python -B -m synapse_reader.kg_build --out-dir C:\data\synapse-graph
 Each build writes one immutable `synapse-graph-v1-<hash>.sqlite` generation
 and atomically replaces `current.json`, a small pointer manifest containing
 `schema_version`, `db_file`, `graph_hash`, `built_at`, `source_mode`,
-`node_count`, and `edge_count`. Point `SYNAPSE_GRAPH_DB` at either the
+`node_count`, and `edge_count`. New snapshots use schema version `1.1` and
+include `kg_object_fields` plus `kg_object_fields_fts`; existing `1.0`
+snapshots (no field tables) remain readable with `field_count: 0` and empty
+`matched_fields`. Indexed fields are sanitized display names from catalog
+columns (`catalog_column`) and view SQL projection names (`sql_select`,
+wildcards/unresolvable/unsafe names omitted), excluding sensitive/user-identity
+columns; fields are deduplicated per `(node_id, field_name)` with
+`catalog_column` preferred, capped at 64 per node and 5000 per snapshot, and
+participate in the deterministic `graph_hash` (so field changes produce a new
+generation and playbook staleness sees the new hash). Point `SYNAPSE_GRAPH_DB` at either the
 `current.json` manifest or a `.sqlite` generation file. Reads open the store
 with SQLite `mode=ro&immutable=1`, never create files, reject unsafe/relative/
 UNC/symlink/junction paths, and never return raw OS paths.
@@ -565,7 +587,11 @@ UNC/symlink/junction paths, and never return raw OS paths.
   integrity, or configuration failures return redacted error envelopes without
   leaking filesystem paths. Structural graph edges reflect catalog metadata,
   naming conventions, and confirmed precedents rather than live row
-  verification, and are surfaced with that provenance warning.
+  verification, and are surfaced with that provenance warning. Indexed object
+  field names are sanitized bounded display names only (no raw SQL, diffs, or
+  PII/user-identity columns), carry `catalog_column`/`sql_select` provenance,
+  and are bounded per node and per snapshot; legacy `1.0` snapshots never
+  expose field matches.
 
 ## Run
 

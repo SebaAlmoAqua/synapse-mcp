@@ -14,10 +14,13 @@ from .contracts import ALLOWED_SCHEMAS, GraphStoreError, GraphValidationError
 from .kg_model import (
     CONFIDENCE_LEVELS,
     EDGE_KINDS,
+    FIELD_SOURCES,
+    MAX_OBJECT_FIELDS_PER_NODE,
     NODE_KINDS,
     GraphEdge,
     GraphNode,
     GraphSnapshotMeta,
+    query_field_tokens,
 )
 from .kg_sqlite import open_graph_readonly
 
@@ -27,6 +30,11 @@ DEFAULT_NEIGHBORS_MAX_ROWS = 50
 MAX_QUERY_LENGTH = 120
 MAX_NODE_ID_LENGTH = 180
 MAX_ROWS_LIMIT = 200
+MAX_MATCHED_FIELDS = 10
+FIELD_TABLES = frozenset({"kg_object_fields", "kg_object_fields_fts"})
+_FIELD_SOURCE_RANK = {
+    source: index for index, source in enumerate(FIELD_SOURCES)
+}
 DIRECTIONS = ("in", "out", "both")
 GRAPH_WARNING = (
     "Structural Knowledge Graph edges reflect catalog metadata, naming "
@@ -152,13 +160,34 @@ def _build_fts5_match_expr(query: str) -> str:
     return " AND ".join(quoted)
 
 
+def _build_field_fts5_match_expr(query: str) -> str:
+    """Build a safe field FTS5 MATCH expression from normalized tokens."""
+    tokens = query_field_tokens(query)
+    quoted = ['"' + token.replace('"', '""') + '"' for token in tokens]
+    return " AND ".join(quoted)
+
+
+@lru_cache(maxsize=1)
+def _demo_graph_inputs():
+    from .kg_build import build_demo_graph_inputs
+
+    return build_demo_graph_inputs()
+
+
+@lru_cache(maxsize=1)
+def _demo_object_fields():
+    from .kg_build import build_object_fields
+
+    return build_object_fields(_demo_graph_inputs())
+
+
 @lru_cache(maxsize=1)
 def _demo_graph_snapshot() -> tuple[
     tuple[GraphNode, ...], tuple[GraphEdge, ...], GraphSnapshotMeta
 ]:
-    from .kg_build import build_demo_graph_inputs, build_graph
+    from .kg_build import build_graph
 
-    return build_graph(build_demo_graph_inputs(), built_at=DEMO_BUILT_AT)
+    return build_graph(_demo_graph_inputs(), built_at=DEMO_BUILT_AT)
 
 
 @dataclass(frozen=True)
@@ -169,6 +198,7 @@ class GraphData:
     meta: dict[str, Any]
     nodes: dict[str, dict[str, Any]]
     edges: tuple[dict[str, Any], ...]
+    fields: tuple[dict[str, Any], ...] = ()
 
 
 def _attributes_dict(attributes: object) -> dict[str, str]:
@@ -318,8 +348,56 @@ def _meta_fields(meta: dict[str, str]) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
+def _field_from_row(row: Any) -> dict[str, Any]:
+    node_id, field_name, field_source, search_text = row
+    if not all(
+        isinstance(value, str)
+        for value in (node_id, field_name, field_source, search_text)
+    ):
+        raise GraphStoreError("source_error", GRAPH_STORE_UNREADABLE)
+    if field_source not in _FIELD_SOURCE_RANK:
+        raise GraphStoreError("source_error", GRAPH_STORE_UNREADABLE)
+    return {
+        "node_id": node_id,
+        "name": field_name,
+        "source": field_source,
+        "search_text": search_text,
+    }
+
+
+def _format_matched_fields(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    deduped: dict[tuple[str, str], dict[str, str]] = {}
+    for entry in entries:
+        name = entry.get("name")
+        source = entry.get("source")
+        if not isinstance(name, str) or not isinstance(source, str):
+            continue
+        key = (name.casefold(), source)
+        if key not in deduped:
+            deduped[key] = {"name": name, "source": source}
+    ordered = sorted(
+        deduped.values(),
+        key=lambda item: (
+            _FIELD_SOURCE_RANK.get(item["source"], len(_FIELD_SOURCE_RANK)),
+            item["name"].casefold(),
+            item["name"],
+        ),
+    )
+    return ordered[:MAX_MATCHED_FIELDS]
+
+
+@lru_cache(maxsize=1)
 def _demo_graph_data() -> GraphData:
     nodes, edges, meta = _demo_graph_snapshot()
+    fields = tuple(
+        {
+            "node_id": field.node_id,
+            "name": field.field_name,
+            "source": field.field_source,
+            "search_text": field.search_text,
+        }
+        for field in _demo_object_fields()
+    )
     meta_fields = {
         "schema_version": meta.schema_version,
         "graph_hash": meta.graph_hash,
@@ -327,6 +405,7 @@ def _demo_graph_data() -> GraphData:
         "source_mode": meta.source_mode,
         "node_count": meta.node_count,
         "edge_count": meta.edge_count,
+        "field_count": len(fields),
         "counts_by_node_kind": dict(meta.counts_by_node_kind),
         "counts_by_edge_kind": dict(meta.counts_by_edge_kind),
     }
@@ -341,7 +420,26 @@ def _demo_graph_data() -> GraphData:
         }
         for edge in edges
     )
-    return GraphData("demo", meta_fields, node_map, edge_list)
+    return GraphData("demo", meta_fields, node_map, edge_list, fields)
+
+
+def _table_names(con: sqlite3.Connection, names: frozenset[str]) -> set[str]:
+    rows = con.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (%s)"
+        % ",".join("?" for _ in names),
+        tuple(sorted(names)),
+    ).fetchall()
+    return {row[0] for row in rows if isinstance(row[0], str)}
+
+
+def _load_live_fields(con: sqlite3.Connection) -> tuple[dict[str, Any], ...]:
+    if not FIELD_TABLES <= _table_names(con, FIELD_TABLES):
+        return ()
+    rows = con.execute(
+        "SELECT node_id, field_name, field_source, search_text "
+        "FROM kg_object_fields ORDER BY node_id, field_name, field_source"
+    ).fetchall()
+    return tuple(_field_from_row(row) for row in rows)
 
 
 def _load_live_graph_data(db_path: Path) -> GraphData | None:
@@ -364,7 +462,9 @@ def _load_live_graph_data(db_path: Path) -> GraphData | None:
                 "FROM kg_edges ORDER BY source_id, target_id, kind"
             ).fetchall()
         )
-        return GraphData("live", meta, node_map, edge_list)
+        fields = _load_live_fields(con)
+        meta["field_count"] = len(fields)
+        return GraphData("live", meta, node_map, edge_list, fields)
 
 
 def load_graph_data(
@@ -406,6 +506,7 @@ def graph_status(
             "demo": False,
             "configured": False,
             "built": False,
+            "field_count": 0,
         }
     if not isinstance(db_path, Path):
         raise GraphValidationError(
@@ -419,9 +520,19 @@ def graph_status(
                 "demo": False,
                 "configured": True,
                 "built": False,
+                "field_count": 0,
             }
         con, _sqlite_path, meta_raw = opened
         meta = _meta_fields(meta_raw)
+        field_count = 0
+        if "kg_object_fields" in _table_names(con, FIELD_TABLES):
+            row = con.execute(
+                "SELECT COUNT(*) FROM kg_object_fields"
+            ).fetchone()
+            if row is None or type(row[0]) is not int or row[0] < 0:
+                raise GraphStoreError("source_error", GRAPH_STORE_UNREADABLE)
+            field_count = row[0]
+        meta["field_count"] = field_count
         node_counts = {kind: 0 for kind in NODE_KINDS}
         for row in con.execute(
             "SELECT kind, COUNT(*) FROM kg_nodes GROUP BY kind"
@@ -450,6 +561,24 @@ def graph_status(
         }
 
 
+def _matching_fields_for_node(
+    fields_by_node: dict[str, list[dict[str, Any]]],
+    node_id: str,
+    query_tokens: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    if not query_tokens:
+        return []
+    matched: list[dict[str, Any]] = []
+    for field in fields_by_node.get(node_id, ()):
+        search_text = field.get("search_text")
+        if not isinstance(search_text, str):
+            continue
+        field_tokens = set(search_text.split())
+        if all(token in field_tokens for token in query_tokens):
+            matched.append({"name": field["name"], "source": field["source"]})
+    return _format_matched_fields(matched)
+
+
 def _search_in_memory(
     data: GraphData,
     query: str,
@@ -457,12 +586,19 @@ def _search_in_memory(
     schema_name: str | None,
 ) -> list[dict[str, Any]]:
     query_cf = query.casefold()
+    query_tokens = query_field_tokens(query)
+    fields_by_node: dict[str, list[dict[str, Any]]] = {}
+    for field in data.fields:
+        fields_by_node.setdefault(field["node_id"], []).append(field)
     ranked: list[tuple[int, dict[str, Any]]] = []
     for node in data.nodes.values():
         if kind is not None and node["kind"] != kind:
             continue
         if schema_name is not None and node["schema_name"] != schema_name:
             continue
+        matched_fields = _matching_fields_for_node(
+            fields_by_node, node["node_id"], query_tokens
+        )
         if node["node_id"] == query:
             score = 0
         elif node["name"].casefold() == query_cf:
@@ -475,9 +611,10 @@ def _search_in_memory(
                 node["schema_name"] or "",
             )
             if not any(query_cf in value.casefold() for value in haystacks):
-                continue
+                if not matched_fields:
+                    continue
             score = 2
-        ranked.append((score, node))
+        ranked.append((score, {**node, "matched_fields": matched_fields}))
     ranked.sort(key=lambda pair: (pair[0], pair[1]["node_id"]))
     return [node for _, node in ranked]
 
@@ -568,11 +705,56 @@ def _search_sqlite(
     ).fetchall():
         _merge_candidate(candidates, _node_from_row(row), 2)
 
+    field_matches: dict[str, list[dict[str, Any]]] = {}
+    if FIELD_TABLES <= _table_names(con, FIELD_TABLES):
+        field_expr = _build_field_fts5_match_expr(query)
+        if field_expr:
+            field_clauses = ["kg_object_fields_fts MATCH ?"]
+            field_params: list[Any] = [field_expr]
+            if kind is not None:
+                field_clauses.append("n.kind = ?")
+                field_params.append(kind)
+            if schema_name is not None:
+                field_clauses.append("n.schema_name = ?")
+                field_params.append(schema_name)
+            field_limit = max_rows * MAX_OBJECT_FIELDS_PER_NODE + 1
+            field_sql = (
+                f"SELECT n.{columns.replace(', ', ', n.')}, "
+                "kg_object_fields_fts.field_name, "
+                "kg_object_fields_fts.field_source "
+                "FROM kg_object_fields_fts "
+                "JOIN kg_nodes n ON n.node_id = kg_object_fields_fts.node_id "
+                f"WHERE {' AND '.join(field_clauses)} "
+                "ORDER BY n.node_id, kg_object_fields_fts.field_name, "
+                "kg_object_fields_fts.field_source LIMIT ?"
+            )
+            for row in con.execute(
+                field_sql, [*field_params, field_limit]
+            ).fetchall():
+                node = _node_from_row(row[:6])
+                field_name, field_source = row[6], row[7]
+                if (
+                    not isinstance(field_name, str)
+                    or field_source not in _FIELD_SOURCE_RANK
+                ):
+                    raise GraphStoreError("source_error", GRAPH_STORE_UNREADABLE)
+                field_matches.setdefault(node["node_id"], []).append(
+                    {"name": field_name, "source": field_source}
+                )
+                _merge_candidate(candidates, node, 2)
+
     ordered = sorted(
         candidates.values(), key=lambda pair: (pair[0], pair[1]["node_id"])
     )
     truncated = len(ordered) > max_rows
-    return [node for _, node in ordered[:max_rows]], truncated
+    items: list[dict[str, Any]] = []
+    for _, node in ordered[:max_rows]:
+        node_id = node["node_id"]
+        matched_fields = _format_matched_fields(
+            field_matches.get(node_id, [])
+        )
+        items.append({**node, "matched_fields": matched_fields})
+    return items, truncated
 
 
 def graph_search(

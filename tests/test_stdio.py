@@ -617,6 +617,8 @@ def test_stdio_demo_server_lists_and_calls_all_twenty_five_tools():
         assert graph_status["status"] == "ok"
         assert graph_status["mode"] == "demo"
         assert graph_status["demo"] is True
+        assert graph_status["schema_version"] == "1.1"
+        assert graph_status["field_count"] > 0
         assert graph_status["warning"]
 
         _send(process, GRAPH_IMPACT)
