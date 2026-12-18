@@ -14,6 +14,8 @@ from synapse_reader.contracts import (
     SYNAPSE_MEMORY_DB_ENV,
     SYNAPSE_MEMORY_WRITE_ENV,
     SYNAPSE_OPERATIONAL_LOGS_ENV,
+    SYNAPSE_PLAYBOOK_DB_ENV,
+    SYNAPSE_PLAYBOOK_WRITE_ENV,
     SYNAPSE_REVEAL_SQL_ENV,
     CatalogUnavailable,
     ColumnInfo,
@@ -62,6 +64,8 @@ EXPECTED_TOOLS = {
     "synapse_downtime_pm",
     "synapse_memory_search",
     "synapse_memory_record",
+    "synapse_playbook_search",
+    "synapse_playbook_record",
     "synapse_graph_status",
     "synapse_graph_search",
     "synapse_graph_neighbors",
@@ -247,11 +251,11 @@ class _RaisingSource:
         raise self.exc
 
 
-def test_lists_exactly_the_twenty_three_tools():
+def test_lists_exactly_the_twenty_five_tools():
     server = build_server(DemoCatalog())
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
-    assert len(tools) == 23
+    assert len(tools) == 25
     for tool in tools:
         assert tool.description and tool.description.strip()
         assert tool.input_schema["type"] == "object"
@@ -1201,10 +1205,10 @@ class _S2AvailableSource:
         )
 
 
-def test_tool_list_contains_twenty_three_tools():
+def test_tool_list_contains_twenty_five_tools():
     tools = asyncio.run(build_server(DemoCatalog()).list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
-    assert len(tools) == 23
+    assert len(tools) == 25
 
 
 def test_mb51_tool_demo_summary_detail_hides_id_usuario_and_enforces_cost_guards():
@@ -2592,6 +2596,345 @@ def test_memory_server_roundtrip_against_real_sqlite(tmp_path):
     encoded = json.dumps(failed)
     assert "private" not in encoded
     assert "C:/private" not in encoded
+
+
+def test_playbook_search_demo_returns_confirmed_synthetic_routes_only():
+    from synapse_reader.playbook import PLAYBOOK_WARNING
+
+    server = build_server(DemoCatalog(), environ={})
+    payload = call(server, "synapse_playbook_search", {})
+    assert payload["status"] == "ok"
+    assert payload["demo"] is True
+    assert payload["warning"] == PLAYBOOK_WARNING
+    assert payload["truncated"] is False
+    assert payload["items"]
+    assert all(item["status"] == "confirmed" for item in payload["items"])
+    assert all(item["decided_by"] == "human" for item in payload["items"])
+    assert all(item["demo"] is True for item in payload["items"])
+
+    filtered = call(
+        server,
+        "synapse_playbook_search",
+        {"context": "catalog"},
+    )
+    assert filtered["status"] == "ok"
+    assert all(item["context_code"] == "catalog" for item in filtered["items"])
+
+    truncated = call(server, "synapse_playbook_search", {"max_rows": 1})
+    assert truncated["truncated"] is True
+    assert len(truncated["items"]) == 1
+
+
+@pytest.mark.parametrize(
+    "arguments,expected_code",
+    [
+        ({"term": "Material"}, "invalid_term"),
+        ({"term": "DROP TABLE"}, "invalid_term"),
+        ({"context": "catalog-x"}, "invalid_context"),
+        ({"route_kind": "form"}, "invalid_route_kind"),
+        ({"route_kind": "menu_node"}, "invalid_route_kind"),
+        ({"max_rows": True}, "invalid_limit"),
+        ({"max_rows": 0}, "invalid_limit"),
+        ({"max_rows": 201}, "invalid_limit"),
+        ({"max_rows": "5"}, "invalid_limit"),
+    ],
+)
+def test_playbook_search_rejects_invalid_arguments_before_source(arguments, expected_code):
+    payload = call(build_server(_ForbiddenSource()), "synapse_playbook_search", arguments)
+    assert payload == {"error": expected_code, "detail": payload["detail"]}
+    assert payload["detail"]
+
+
+def test_playbook_record_demo_refuses_writes_and_keeps_validation_first():
+    server = build_server(
+        DemoCatalog(),
+        environ={
+            SYNAPSE_PLAYBOOK_DB_ENV: "C:\\data\\playbook.db",
+            SYNAPSE_PLAYBOOK_WRITE_ENV: "1",
+        },
+    )
+    pending = {
+        "route_key": "material_id_column",
+        "term_code": "material_id",
+        "context_code": "catalog",
+        "route_kind": "view_column",
+        "target_ref": "synapse:view:IND.vMB51",
+        "evidence_ref": "synapse:contract:sha256",
+    }
+    refused = call(server, "synapse_playbook_record", pending)
+    assert refused["status"] == "source_unavailable"
+    assert refused["error"] == "demo_read_only"
+    assert refused["demo"] is True
+    assert refused["warning"]
+
+    invalid_url = call(
+        server,
+        "synapse_playbook_record",
+        {**pending, "evidence_ref": "https://evil.example/raw"},
+    )
+    assert invalid_url["error"] == "invalid_evidence_ref"
+
+    invalid_target = call(
+        server,
+        "synapse_playbook_record",
+        {**pending, "target_field": "DROP TABLE x;"},
+    )
+    assert invalid_target["error"] == "invalid_target_field"
+
+    confirmed_agent = call(
+        server,
+        "synapse_playbook_record",
+        {**pending, "status": "confirmed", "decided_by": "agent"},
+    )
+    assert confirmed_agent["error"] == "invalid_decided_by"
+
+    pending_human = call(
+        server,
+        "synapse_playbook_record",
+        {**pending, "decided_by": "human"},
+    )
+    assert pending_human["error"] == "invalid_decided_by"
+
+    invalid_kind = call(
+        server,
+        "synapse_playbook_record",
+        {**pending, "route_kind": "menu_node"},
+    )
+    assert invalid_kind["error"] == "invalid_route_kind"
+
+
+def test_playbook_search_non_demo_requires_valid_db_path_without_demo_fallback():
+    server = build_server(_UnavailableSource(), environ={})
+    unavailable = call(server, "synapse_playbook_search", {})
+    assert unavailable["status"] == "source_unavailable"
+    assert unavailable["error"] == "source_unavailable"
+    assert unavailable["demo"] is False
+    assert unavailable["items"] == []
+    assert unavailable["truncated"] is False
+    assert unavailable["warning"]
+
+    for bad in ("relative.db", ":memory:", "file:memory.db", "C:\\data\\..\\x.db", ""):
+        invalid = call(
+            build_server(_UnavailableSource(), environ={SYNAPSE_PLAYBOOK_DB_ENV: bad}),
+            "synapse_playbook_search",
+            {},
+        )
+        assert invalid["status"] == "source_unavailable"
+        assert invalid["demo"] is False
+        assert invalid["items"] == []
+
+
+def test_playbook_record_non_demo_requires_literal_write_gate_and_valid_db_path():
+    pending = {
+        "route_key": "material_id_column",
+        "term_code": "material_id",
+        "context_code": "catalog",
+        "route_kind": "view_column",
+        "target_ref": "synapse:view:IND.vMB51",
+        "evidence_ref": "synapse:contract:sha256",
+    }
+    db_env = {SYNAPSE_PLAYBOOK_DB_ENV: "C:\\data\\playbook.db"}
+    cases = [
+        {},
+        {SYNAPSE_PLAYBOOK_WRITE_ENV: "1"},
+        db_env,
+        {**db_env, SYNAPSE_PLAYBOOK_WRITE_ENV: "0"},
+        {**db_env, SYNAPSE_PLAYBOOK_WRITE_ENV: "true"},
+        {**db_env, SYNAPSE_PLAYBOOK_WRITE_ENV: "yes"},
+        {**db_env, SYNAPSE_PLAYBOOK_WRITE_ENV: "on"},
+        {**db_env, SYNAPSE_PLAYBOOK_WRITE_ENV: " 1x "},
+        {
+            SYNAPSE_PLAYBOOK_DB_ENV: "relative.db",
+            SYNAPSE_PLAYBOOK_WRITE_ENV: "1",
+        },
+    ]
+    for environ in cases:
+        payload = call(
+            build_server(_UnavailableSource(), environ=environ),
+            "synapse_playbook_record",
+            pending,
+        )
+        assert payload["status"] == "source_unavailable"
+        assert payload["error"] == "source_unavailable"
+        assert payload["demo"] is False
+        assert payload["warning"]
+
+
+def test_playbook_server_roundtrip_pending_confirm_reject_visibility(tmp_path):
+    from synapse_reader.playbook import PLAYBOOK_WARNING
+
+    db_path = tmp_path / "playbook.db"
+    environ = {
+        SYNAPSE_PLAYBOOK_DB_ENV: str(db_path),
+        SYNAPSE_PLAYBOOK_WRITE_ENV: "1",
+    }
+    server = build_server(_UnavailableSource(), environ=environ)
+    base = {
+        "route_key": "material_id_column",
+        "term_code": "material_id",
+        "context_code": "catalog",
+        "route_kind": "view_column",
+        "target_ref": "synapse:view:IND.vMB51",
+        "evidence_ref": "synapse:contract:sha256",
+    }
+
+    missing = call(server, "synapse_playbook_search", {})
+    assert missing["status"] == "no_matching_evidence"
+    assert missing["demo"] is False
+    assert missing["items"] == []
+    assert not db_path.exists()
+
+    pending = call(server, "synapse_playbook_record", base)
+    assert pending["status"] == "ok"
+    assert pending["demo"] is False
+    assert pending["warning"] == PLAYBOOK_WARNING
+    assert pending["record"]["revision"] == 1
+    assert pending["record"]["status"] == "pending"
+    assert pending["record"]["decided_by"] == "agent"
+
+    hidden_pending = call(server, "synapse_playbook_search", {"term": "material_id"})
+    assert hidden_pending["status"] == "no_matching_evidence"
+    assert hidden_pending["items"] == []
+
+    confirmed = call(
+        server,
+        "synapse_playbook_record",
+        {
+            **base,
+            "status": "confirmed",
+            "decided_by": "human",
+            "target_field": "Material_Id",
+            "verified_graph_hash": "A" * 64,
+        },
+    )
+    assert confirmed["status"] == "ok"
+    assert confirmed["record"]["revision"] == 2
+    assert confirmed["record"]["verified_graph_hash"] == "a" * 64
+
+    visible = call(server, "synapse_playbook_search", {"term": "material_id"})
+    assert visible["status"] == "ok"
+    assert visible["demo"] is False
+    assert visible["truncated"] is False
+    assert visible["warning"] == PLAYBOOK_WARNING
+    assert len(visible["items"]) == 1
+    item = visible["items"][0]
+    assert item["route_key"] == "material_id_column"
+    assert item["revision"] == 2
+    assert item["status"] == "confirmed"
+    assert item["target_field"] == "Material_Id"
+    assert item["snapshot_status"] == "unverified"
+    assert item["stale"] is False
+    assert item["demo"] is False
+
+    rejected = call(
+        server,
+        "synapse_playbook_record",
+        {**base, "status": "rejected", "decided_by": "human"},
+    )
+    assert rejected["record"]["revision"] == 3
+    hidden_rejected = call(server, "synapse_playbook_search", {})
+    assert hidden_rejected["status"] == "no_matching_evidence"
+    assert hidden_rejected["items"] == []
+
+
+def test_playbook_search_store_errors_are_redacted(tmp_path):
+    from synapse_reader.contracts import PlaybookStoreError
+
+    corrupt_db = tmp_path / "corrupt.sqlite"
+    corrupt_db.write_bytes(b"not a database")
+    server = build_server(
+        _UnavailableSource(),
+        environ={SYNAPSE_PLAYBOOK_DB_ENV: str(corrupt_db)},
+    )
+    failed = call(server, "synapse_playbook_search", {})
+    assert failed["status"] == "source_error"
+    assert failed["error"] == "source_error"
+    assert failed["demo"] is False
+    assert failed["items"] == []
+    assert failed["warning"]
+    encoded = json.dumps(failed)
+    assert str(corrupt_db) not in encoded
+    assert "corrupt.sqlite" not in encoded
+
+    import types
+
+    fake = types.ModuleType("synapse_reader.playbook_sqlite")
+
+    def broken(db_path, request, *, current_graph_hash=None):
+        raise PlaybookStoreError("source_error", "SECRET-C:\\private\\playbook.db")
+
+    def broken_record(db_path, request):
+        raise PlaybookStoreError("source_error", "SECRET-C:\\private\\playbook.db")
+
+    fake.search_playbook_readonly = broken
+    fake.record_playbook_revision = broken_record
+    original = sys.modules.get("synapse_reader.playbook_sqlite")
+    sys.modules["synapse_reader.playbook_sqlite"] = fake
+    try:
+        failing_server = build_server(
+            _UnavailableSource(),
+            environ={
+                SYNAPSE_PLAYBOOK_DB_ENV: str(tmp_path / "playbook.db"),
+                SYNAPSE_PLAYBOOK_WRITE_ENV: "1",
+            },
+        )
+        failed_search = call(failing_server, "synapse_playbook_search", {})
+        assert failed_search["status"] == "source_error"
+        assert "SECRET" not in json.dumps(failed_search)
+        failed_record = call(
+            failing_server,
+            "synapse_playbook_record",
+            {
+                "route_key": "material_id_column",
+                "term_code": "material_id",
+                "context_code": "catalog",
+                "route_kind": "view_column",
+                "target_ref": "synapse:view:IND.vMB51",
+                "evidence_ref": "synapse:contract:sha256",
+            },
+        )
+        assert failed_record["status"] == "source_error"
+        assert "SECRET" not in json.dumps(failed_record)
+    finally:
+        if original is None:
+            sys.modules.pop("synapse_reader.playbook_sqlite", None)
+        else:
+            sys.modules["synapse_reader.playbook_sqlite"] = original
+
+
+def test_playbook_store_errors_from_tampered_db_are_redacted(tmp_path):
+    db_path = tmp_path / "playbook.db"
+    environ = {
+        SYNAPSE_PLAYBOOK_DB_ENV: str(db_path),
+        SYNAPSE_PLAYBOOK_WRITE_ENV: "1",
+    }
+    server = build_server(_UnavailableSource(), environ=environ)
+    base = {
+        "route_key": "material_id_column",
+        "term_code": "material_id",
+        "context_code": "catalog",
+        "route_kind": "view_column",
+        "target_ref": "synapse:view:IND.vMB51",
+        "evidence_ref": "synapse:contract:sha256",
+    }
+    import sqlite3
+    from contextlib import closing
+
+    assert call(server, "synapse_playbook_record", base)["status"] == "ok"
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.execute("PRAGMA ignore_check_constraints=ON")
+        con.execute(
+            """INSERT INTO playbook_route_revisions VALUES
+               ('material_id_column', 2, 'confirmed', 'material_id', 'catalog',
+                'view_column', 'synapse:view:IND.vMB51', NULL, NULL, NULL,
+                'C:/private/path', 'human', '2026-12-18T00:00:00+00:00')"""
+        )
+    failed = call(server, "synapse_playbook_search", {})
+    assert failed["status"] == "source_error"
+    assert failed["demo"] is False
+    assert "private" not in json.dumps(failed)
+
+
 def _write_graph_snapshot(out_dir):
     from synapse_reader import kg_model as model
     from synapse_reader import kg_sqlite as sqlite_store
