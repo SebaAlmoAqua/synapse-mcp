@@ -925,3 +925,81 @@ def test_demo_purchase_order_is_not_production_order():
 def test_demo_latest_plant_month_before_material_filter():
     rows, _ = DemoCatalog().fetch_rim_stock(material_ids=["10012345", "10099999"])
     assert {(r.plant, r.calmonth) for r in rows} == {("A060", "202602"), ("A061", "202601")}
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        "OPENROWSET",
+        "OPENQUERY",
+        "OPENDATASOURCE",
+        "DENY",
+        "DBCC",
+        "BACKUP",
+        "RESTORE",
+        "WAITFOR",
+    ],
+)
+def test_analyze_sql_contract_rejects_extended_forbidden_keywords(keyword):
+    sql = (
+        f"SELECT TOP (5) material_id FROM IND.vMB51 "
+        f"WHERE material_id = '1' AND {keyword} x"
+    )
+    payload = analyze_sql_contract(sql)
+    assert payload["read_only_safe"] is False
+    assert payload["serverless_safe"] is False
+    assert "forbidden_write_or_exec_statement" in payload["findings"]
+
+
+def test_analyze_sql_contract_ignores_extended_keywords_in_comments_and_literals():
+    sql = (
+        "-- OPENROWSET DBCC BACKUP RESTORE WAITFOR\n"
+        "SELECT TOP (5) material_id FROM IND.vMB51\n"
+        "/* OPENQUERY OPENDATASOURCE DENY DBCC */\n"
+        "WHERE note = 'OPENROWSET DBCC BACKUP WAITFOR'"
+    )
+    payload = analyze_sql_contract(sql)
+    assert payload["read_only_safe"] is True
+    assert payload["serverless_safe"] is True
+    assert payload["findings"] == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "db..table",
+        "db..table t JOIN db..b ON 1 = 1",
+        "srv.db.IND.t",
+        "IND.a, dbo.b",
+    ],
+)
+def test_analyze_sql_contract_rejects_malformed_or_disallowed_table_chains(source):
+    payload = analyze_sql_contract(
+        f"SELECT TOP (5) material_id FROM {source} WHERE material_id = '1'"
+    )
+    assert "non_allowed_schema_reference" in payload["findings"]
+    assert payload["serverless_safe"] is False
+
+
+def test_analyze_sql_contract_allows_comma_separated_allowed_schemas():
+    payload = analyze_sql_contract(
+        "SELECT TOP (5) a.material_id FROM IND.a a, IND.b b "
+        "WHERE a.material_id = '1'"
+    )
+    assert "non_allowed_schema_reference" not in payload["findings"]
+    assert payload["read_only_safe"] is True
+    assert payload["serverless_safe"] is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM IND.vMB51 WHERE material_id = '1'",
+        "SELECT TOP (5) material_id FROM IND.vMB51",
+        "SELECT material_id FROM IND.vMB51 WHERE material_id = '1'",
+    ],
+)
+def test_analyze_sql_contract_serverless_requires_where_cap_and_no_star(sql):
+    payload = analyze_sql_contract(sql)
+    assert payload["read_only_safe"] is True
+    assert payload["serverless_safe"] is False

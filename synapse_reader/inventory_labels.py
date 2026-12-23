@@ -89,6 +89,14 @@ _FORBIDDEN_KEYWORDS = frozenset(
         "EXECUTE",
         "GRANT",
         "REVOKE",
+        "OPENROWSET",
+        "OPENQUERY",
+        "OPENDATASOURCE",
+        "DENY",
+        "DBCC",
+        "BACKUP",
+        "RESTORE",
+        "WAITFOR",
     }
 )
 _PT_TOTAL_FIELDS = (
@@ -772,6 +780,31 @@ def _projection_star(level):
     return False
 
 
+def _disallowed_table_reference(level, start):
+    """Fail closed on malformed or disallowed dotted table references."""
+    if start >= len(level):
+        return False
+    if level[start] == ("symbol", "."):
+        return True
+    if level[start][0] not in {"word", "identifier"}:
+        return False
+    parts = []
+    pos = start
+    while True:
+        if pos >= len(level) or level[pos][0] not in {"word", "identifier"}:
+            return True
+        parts.append(level[pos][1])
+        pos += 1
+        if pos >= len(level) or level[pos] != ("symbol", "."):
+            break
+        pos += 1
+        if pos >= len(level) or level[pos] == ("symbol", "."):
+            return True
+    if len(parts) > 3:
+        return True
+    return len(parts) >= 2 and parts[-2].upper() not in ALLOWED_SCHEMAS
+
+
 def _has_disallowed_schema(level):
     in_from = False
     for i, (kind, value) in enumerate(level):
@@ -781,14 +814,7 @@ def _has_disallowed_schema(level):
             in_from = value != "INTO"
         elif not (in_from and (kind, value) == ("symbol", ",")):
             continue
-        pos = i + 1
-        parts = []
-        while pos < len(level) and level[pos][0] in {"word", "identifier"}:
-            parts.append(level[pos][1])
-            if pos + 1 >= len(level) or level[pos + 1] != ("symbol", "."):
-                break
-            pos += 2
-        if len(parts) >= 2 and parts[-2].upper() not in ALLOWED_SCHEMAS:
+        if _disallowed_table_reference(level, i + 1):
             return True
     return False
 
@@ -892,6 +918,9 @@ def analyze_sql_contract(
         and "non_allowed_schema_reference" not in findings
         and "forbidden_like_escape" not in findings
         and "forbidden_pii_column" not in findings
+        and "missing_where_clause" not in findings
+        and "missing_row_cap_or_group_by" not in findings
+        and "select_star_warning" not in findings
     )
     return {
         "status": "ok",
