@@ -28,11 +28,12 @@ from .inventory_labels import (
     validate_labels_request,
 )
 from .master_trace import (
-    MAX_MATERIAL_WINDOW_DAYS, normalize_sap_material_id, pad_sap_material_id,
+    normalize_sap_material_id, pad_sap_material_id,
     validate_material_ids, validate_lot_code,
     validate_order_number as validate_order_number,
     validate_plant_code as validate_plant_code,
-    validate_date_window, validate_max_rows, validate_order_status_request,
+    validate_max_rows, validate_oh08_window, validate_order_status_request,
+    validate_pt_lot_summary_request,
 )
 from .catalog import (
     LIVE_ALIAS, validate_object_name, validate_pagination, validate_query_fragment,
@@ -666,9 +667,7 @@ class SynapseCatalog(CatalogSource):
             value for mid in validate_material_ids(material_ids)
             for value in (pad_sap_material_id(mid), mid)
         ))
-        dates = validate_date_window(window_start, window_end, max_days=MAX_MATERIAL_WINDOW_DAYS)
-        if dates[0] is None:
-            raise SynapseQueryError("invalid_window", "OH08 requires a date window")
+        dates = validate_oh08_window(window_start, window_end)
         placeholders = ", ".join("?" for _ in ids)
         sql = f"""
             SELECT TOP (?) [Material], COUNT(*), MIN([Fecha_de_contabilización]),
@@ -727,17 +726,20 @@ class SynapseCatalog(CatalogSource):
                              window_end=None, max_rows=50
                              ) -> tuple[tuple[PtLotSummaryRecord, ...], bool]:
         self._require_live()
+        request = validate_pt_lot_summary_request(
+            lot, material_id, window_start, window_end, max_rows
+        )
         filters, params = [], []
-        if lot is not None:
+        if request["lot"] is not None:
             filters.append("[Lote producción final] = ?")
-            params.append(validate_lot_code(lot))
-        elif material_id is None or window_start is None:
-            raise SynapseQueryError("missing_filter", "Lot or material with date window required")
-        if material_id is not None:
+            params.append(request["lot"])
+        if request["material_id"] is not None:
             filters.append("[Material] = ?")
-            params.append(int(normalize_sap_material_id(material_id)))
-        dates = validate_date_window(window_start, window_end, max_days=180)
-        _add_dates(filters, params, "[Fecha de contabilización]", *dates)
+            params.append(int(request["material_id"]))
+        _add_dates(
+            filters, params, "[Fecha de contabilización]",
+            request["window_start"], request["window_end"],
+        )
         sql = f"""
             SELECT TOP (?) [Lote producción final], CAST([Material] AS varchar(30)),
                 MAX([Material_T]), [CentroSAP], MAX([Planta_Elaboradora]), MAX([Producto]),
@@ -749,7 +751,9 @@ class SynapseCatalog(CatalogSource):
             GROUP BY [Lote producción final], [Material], [CentroSAP], [CMV]
             ORDER BY MAX([Fecha de contabilización]) DESC, [Lote producción final] DESC
         """
-        return self._trace_page(sql, params, max_rows, PtLotSummaryRecord, (18, 19), (20,))
+        return self._trace_page(
+            sql, params, request["max_rows"], PtLotSummaryRecord, (18, 19), (20,)
+        )
 
     def fetch_lot_accounting(self, *, lot: str, max_rows: int = 50
                              ) -> tuple[tuple[LotAccountingRecord, ...], bool]:

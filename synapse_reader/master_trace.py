@@ -26,6 +26,7 @@ from .contracts import (
 
 MAX_MATERIAL_IDS = 36
 MAX_MATERIAL_WINDOW_DAYS = 366
+MAX_PT_LOT_WINDOW_DAYS = 180
 DEFAULT_MATERIAL_WINDOW_DAYS = 30
 MAX_ORDER_WINDOW_DAYS = 90
 PRODUCT_360_MAX_DAYS = MAX_ORDER_WINDOW_DAYS
@@ -175,6 +176,53 @@ def validate_date_window(
             "invalid_window", f"date window must be at most {max_days} days"
         )
     return start_date.isoformat(), end_date.isoformat()
+
+
+def validate_oh08_window(
+    window_start: object, window_end: object
+) -> tuple[str, str]:
+    """Validate the required bounded OH08 date window."""
+    start, end = validate_date_window(
+        window_start,
+        window_end,
+        max_days=MAX_MATERIAL_WINDOW_DAYS,
+        default_days=None,
+    )
+    if start is None:
+        raise SynapseQueryError("invalid_window", "OH08 requires a date window")
+    return start, end
+
+
+def validate_pt_lot_summary_request(
+    lot: object = None,
+    material_id: object = None,
+    window_start: object = None,
+    window_end: object = None,
+    max_rows: object = 50,
+) -> dict[str, Any]:
+    """Validate PT lot summary filters and enforce the serverless cost guard."""
+    lot_code = validate_lot_code(lot) if lot is not None else None
+    if lot_code is None and (material_id is None or window_start is None):
+        raise SynapseQueryError(
+            "missing_filter", "Lot or material with date window required"
+        )
+    material_code = (
+        None if material_id is None else normalize_sap_material_id(material_id)
+    )
+    start, end = validate_date_window(
+        window_start,
+        window_end,
+        max_days=MAX_PT_LOT_WINDOW_DAYS,
+        default_days=None,
+    )
+    rows = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+    return {
+        "lot": lot_code,
+        "material_id": material_code,
+        "window_start": start,
+        "window_end": end,
+        "max_rows": rows,
+    }
 
 
 def validate_order_number(value: object) -> str | None:

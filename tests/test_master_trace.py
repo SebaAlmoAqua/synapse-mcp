@@ -270,6 +270,34 @@ def test_order_status_request_requires_bounded_predicate_and_canonicalizes():
     ) == "invalid_limit"
 
 
+def test_demo_catalog_enforces_live_request_validation_parity():
+    demo = DemoCatalog()
+    assert _error_code(
+        demo.fetch_oh08_summary,
+        material_ids=("10012345",),
+        window_start=None,
+        window_end=None,
+    ) == "invalid_window"
+    assert _error_code(demo.fetch_order_status) == "unbounded_query"
+    assert _error_code(demo.fetch_order_status, plant="A060") == "unbounded_query"
+    assert _error_code(demo.fetch_plan_compliance) == "unbounded_query"
+    assert _error_code(
+        demo.fetch_pt_lot_summary, material_id="10012345"
+    ) == "missing_filter"
+    assert _error_code(
+        demo.fetch_pt_lot_summary,
+        material_id="10012345",
+        window_start="2026-01-01",
+        window_end="2026-07-01",
+    ) == "invalid_window"
+    rows, truncated = demo.fetch_pt_lot_summary(
+        material_id="10012345",
+        window_start="2026-01-01",
+        window_end="2026-06-30",
+    )
+    assert [row.lot for row in rows] == ["LOT-2026-001"] and truncated is False
+
+
 def _master(**overrides) -> MaterialMasterRecord:
     base = {
         "requested_material": "10012345",
@@ -709,7 +737,12 @@ def test_demo_catalog_order_plan_and_trace_fixtures_are_filtered_and_truncated()
     by_material, _ = demo.fetch_order_status(material_id="10012345")
     assert [record.order_number for record in by_material] == ["40001234"]
 
-    by_plant, truncated = demo.fetch_order_status(plant="a060", max_rows=1)
+    by_plant, truncated = demo.fetch_order_status(
+        plant="a060",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+        max_rows=1,
+    )
     assert len(by_plant) == 1
     assert truncated is True
 
@@ -757,7 +790,11 @@ def test_demo_catalog_product_360_fixture_and_validation():
             window_start="2026-01-01",
             window_end="2026-02-01",
         ),
-        pt_records=demo.fetch_pt_lot_summary(material_id="10012345")[0],
+        pt_records=demo.fetch_pt_lot_summary(
+            material_id="10012345",
+            window_start="2026-01-01",
+            window_end="2026-02-01",
+        )[0],
         plan_records=demo.fetch_plan_compliance(material_id="10012345")[0],
         demo=True,
     )

@@ -362,6 +362,31 @@ def test_trace_invalid_before_io(method, kwargs):
         getattr(catalog, method)(**kwargs)
 
 
+def test_demo_and_live_share_request_validation_codes():
+    from synapse_reader.demo import DemoCatalog
+
+    catalog, driver = source()
+    demo = DemoCatalog()
+    cases = [
+        ("fetch_oh08_summary",
+         dict(material_ids=("42",), window_start=None, window_end=None)),
+        ("fetch_order_status", {}),
+        ("fetch_order_status", dict(plant="A060")),
+        ("fetch_plan_compliance", {}),
+        ("fetch_pt_lot_summary", dict(material_id="42")),
+        ("fetch_pt_lot_summary",
+         dict(material_id="42", window_start="2026-01-01",
+              window_end="2026-07-01")),
+    ]
+    for method, kwargs in cases:
+        with pytest.raises(SynapseQueryError) as live_error:
+            getattr(catalog, method)(**kwargs)
+        with pytest.raises(SynapseQueryError) as demo_error:
+            getattr(demo, method)(**kwargs)
+        assert demo_error.value.code == live_error.value.code
+    assert not driver.calls
+
+
 def test_master_left_join_preserves_missing_and_caps_duplicates():
     conn = Connection([("42", 42, datetime(2026, 1, 1)) + (None,) * 19,
                        ("43",) + (None,) * 21])
