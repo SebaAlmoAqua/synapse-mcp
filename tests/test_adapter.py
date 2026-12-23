@@ -322,9 +322,9 @@ TRACE_CALLS = [
     ("fetch_oh08_summary", dict(material_ids=("42",), **WINDOW)),
     ("fetch_order_status", dict(material_id="42")),
     ("fetch_plan_compliance", dict(material_id="42")),
-    ("fetch_pt_lot_summary", dict(lot="123")),
-    ("fetch_lot_accounting", dict(lot="123")),
-    ("fetch_harvest_f5", dict(lot="123")),
+    ("fetch_pt_lot_summary", dict(lot="123", **WINDOW)),
+    ("fetch_lot_accounting", dict(lot="123", **WINDOW)),
+    ("fetch_harvest_f5", dict(lot="123", **WINDOW)),
 ]
 
 
@@ -362,6 +362,68 @@ def test_trace_invalid_before_io(method, kwargs):
         getattr(catalog, method)(**kwargs)
 
 
+@pytest.mark.parametrize("method,kwargs", [
+    ("fetch_pt_lot_summary", dict(lot="123")),
+    ("fetch_pt_lot_summary", dict(lot="123", window_start="2026-01-01")),
+    ("fetch_pt_lot_summary", dict(lot="123", window_start="2026-02-01",
+                                   window_end="2026-01-01")),
+    ("fetch_pt_lot_summary", dict(lot="123", window_start="2026-01-01",
+                                   window_end="2026-07-01")),
+    ("fetch_lot_accounting", dict(lot="123")),
+    ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01")),
+    ("fetch_lot_accounting", dict(lot="123", window_start="2026-02-01",
+                                  window_end="2026-01-01")),
+    ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01",
+                                  window_end="2026-07-01")),
+    ("fetch_harvest_f5", dict(lot="123")),
+    ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01")),
+    ("fetch_harvest_f5", dict(lot="123", window_start="2026-02-01",
+                              window_end="2026-01-01")),
+    ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01",
+                              window_end="2026-07-01")),
+])
+def test_lot_window_invalid_codes_before_io(method, kwargs):
+    catalog, driver = source()
+    with pytest.raises(SynapseQueryError) as exc:
+        getattr(catalog, method)(**kwargs)
+    assert exc.value.code == "invalid_window"
+    assert not driver.calls
+
+
+def test_demo_and_live_share_request_validation_codes():
+    from synapse_reader.demo import DemoCatalog
+
+    catalog, driver = source()
+    demo = DemoCatalog()
+    cases = [
+        ("fetch_oh08_summary",
+         dict(material_ids=("42",), window_start=None, window_end=None)),
+        ("fetch_order_status", {}),
+        ("fetch_order_status", dict(plant="A060")),
+        ("fetch_plan_compliance", {}),
+        ("fetch_pt_lot_summary", dict(material_id="42")),
+        ("fetch_pt_lot_summary", dict(lot="123")),
+        ("fetch_pt_lot_summary",
+         dict(material_id="42", window_start="2026-01-01",
+              window_end="2026-07-01")),
+        ("fetch_lot_accounting", dict(lot="123")),
+        ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01")),
+        ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01",
+                                      window_end="2026-07-01")),
+        ("fetch_harvest_f5", dict(lot="123")),
+        ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01")),
+        ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01",
+                                  window_end="2026-07-01")),
+    ]
+    for method, kwargs in cases:
+        with pytest.raises(SynapseQueryError) as live_error:
+            getattr(catalog, method)(**kwargs)
+        with pytest.raises(SynapseQueryError) as demo_error:
+            getattr(demo, method)(**kwargs)
+        assert demo_error.value.code == live_error.value.code
+    assert not driver.calls
+
+
 def test_master_left_join_preserves_missing_and_caps_duplicates():
     conn = Connection([("42", 42, datetime(2026, 1, 1)) + (None,) * 19,
                        ("43",) + (None,) * 21])
@@ -396,10 +458,11 @@ def test_oh08_grouped_padded_and_bounded():
      ("42", PADDED), ("987", "42") + (None,) * 8 + (Decimal("1.25"), None, None, None, 1), "plan_kg"),
     ("fetch_pt_lot_summary", dict(material_id="42", **WINDOW), "vPT_Consolidado",
      (42, *WINDOW.values()), ("123", "42") + (None,) * 16 + (Decimal("1.25"), None, 1), "total_label_weight"),
-    ("fetch_lot_accounting", dict(lot="123"), "vContabilizacionLotes",
-     ("123",), ("123",) + (None,) * 9 + (Decimal("1.25"), None), "kilos"),
-    ("fetch_harvest_f5", dict(lot="123"), "AquainSAP_BASE_MM_CONSOLIDADO",
-     ("123", "123"), (1, "123") + (None,) * 15 + (Decimal("1.25"), None, None), "pieces"),
+    ("fetch_lot_accounting", dict(lot="123", **WINDOW), "vContabilizacionLotes",
+     ("123", *WINDOW.values()), ("123",) + (None,) * 9 + (Decimal("1.25"), None), "kilos"),
+    ("fetch_harvest_f5", dict(lot="123", **WINDOW), "AquainSAP_BASE_MM_CONSOLIDADO",
+     ("123", *WINDOW.values(), "123", "123", *WINDOW.values()),
+     (1, "123") + (None,) * 15 + (Decimal("1.25"), None, None), "pieces"),
 ])
 def test_trace_lookahead(count, method, kwargs, view, params, row, metric):
     conn = Connection([row] * count)
@@ -416,6 +479,41 @@ def test_trace_lookahead(count, method, kwargs, view, params, row, metric):
         assert records[0].actual is records[0].committed is records[0].assigned is None
     if metric in ("plan_kg", "total_label_weight"):
         assert "GROUP BY" in sql and "SUM(" in sql and "COUNT(*)" in sql
+
+
+def test_lot_accounting_sql_has_bounded_half_open_date_predicate():
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_lot_accounting(lot="123", **WINDOW)
+    sql, bound = conn.calls[-1]
+    normalized = " ".join(sql.split())
+    assert "TOP (?)" in normalized
+    assert "[Fecha de contabilización] >= CAST(? AS date)" in normalized
+    assert "[Fecha de contabilización] < CAST(? AS date)" in normalized
+    assert bound == (51, "123", *WINDOW.values())
+
+
+def test_harvest_f5_sql_eliminates_lot_or_scan_with_bounded_union_all():
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_harvest_f5(lot="123", **WINDOW)
+    sql, bound = conn.calls[-1]
+    normalized = " ".join(sql.split())
+    assert normalized.startswith("SELECT TOP (?) [Id],")
+    assert "SELECT TOP (?) *" not in normalized
+    assert "AS [NroPiezas]" in normalized
+    assert "AS [Kilos]" in normalized
+    assert "AS [PorcRendimiento]" in normalized
+    assert normalized.count("UNION ALL") == 1
+    assert "[LoteTrazable] = ? OR [LoteTrazableF5] = ?" not in normalized
+    assert "WHERE [LoteTrazable] = ? AND [FechaCosecha] >= CAST(? AS date)" in normalized
+    assert "[LoteTrazableF5] = ? AND ([LoteTrazable] IS NULL OR [LoteTrazable] <> ?)" in normalized
+    assert normalized.count("[FechaCosecha] >= CAST(? AS date)") == 2
+    assert normalized.count("[FechaCosecha] < CAST(? AS date)") == 2
+    assert normalized.endswith("ORDER BY [Id] DESC")
+    assert bound == (
+        51, "123", *WINDOW.values(), "123", "123", *WINDOW.values()
+    )
 
 
 @pytest.mark.parametrize("error,expected", [(Error(SECRET), CatalogUnavailable),
@@ -436,8 +534,8 @@ def test_trace_consistent_bound_identifiers():
     assert conn.calls[-1][1] == (51, "ORD-1", "CL01")
     conn = Connection([])
     catalog, _ = source(conn)
-    catalog.fetch_pt_lot_summary(lot="L9020260225")
-    assert conn.calls[-1][1] == (51, "L9020260225")
+    catalog.fetch_pt_lot_summary(lot="L9020260225", **WINDOW)
+    assert conn.calls[-1][1] == (51, "L9020260225", *WINDOW.values())
     with pytest.raises(SynapseQueryError):
         catalog.fetch_material_master(material_ids=("0000",))
 
@@ -452,6 +550,7 @@ MB51 = dict(view_scope="all", **WINDOW)
     ("fetch_rim_stock", dict(storage_location="A1")),
     ("fetch_emitted_labels", dict(plant="CL01")),
 ])
+
 def test_inventory_gate_and_required_filters(method, kwargs):
     disabled, driver = source(env={})
     with pytest.raises(SourceUnavailable):
@@ -473,6 +572,12 @@ def test_inventory_gate_and_required_filters(method, kwargs):
     ("fetch_rim_stock", dict(material_ids=("42",) * 37)),
     ("fetch_emitted_labels", dict(label_number="x';--")),
     ("fetch_emitted_labels", dict(lot="L1", max_rows=0)),
+    ("fetch_emitted_labels", dict(label_number="LBL-1")),
+    ("fetch_emitted_labels", dict(label_number="LBL-1", window_start="2026-01-01")),
+    ("fetch_emitted_labels", dict(label_number="LBL-1", **dict(
+        window_start="2026-02-01", window_end="2026-01-01"))),
+    ("fetch_emitted_labels", dict(label_number="LBL-1", **dict(
+        window_start="2026-01-01", window_end="2026-07-01"))),
 ])
 def test_inventory_invalid_before_io(method, kwargs):
     catalog, driver = source()
@@ -529,7 +634,8 @@ def test_mb51_rejects_unsupported_scope_filters(scope, extra):
     ("fetch_rim_stock", dict(material_ids=("00042", "7")), "[BW].[vInformeStockRIM_OH13]",
      (42, 7), ("CL01", "202601", "A1", PADDED, None, "KG", Decimal("1.25"), float("nan")),
      "free_stock"),
-    ("fetch_emitted_labels", {}, "[IND].[vZPR_CONSULTA_ETIQ_N]", ("42", PADDED),
+    ("fetch_emitted_labels", WINDOW, "[IND].[vZPR_CONSULTA_ETIQ_N]",
+     ("42", PADDED, "2026-01-01", "2026-02-01"),
      (None,) * 7 + ("1,25",) + (None,) * 8 + (" A ", "", None, "B", " ") +
      (None,) * 7 + ("X", "0", "No", "n", "false", "Restringido", "NO HABILITADO", "-", "1", None),
      "net_weight_kg"),
@@ -551,6 +657,10 @@ def test_inventory_pages(count, method, kwargs, view, params, row, metric):
         assert record.restrictions == ("A", "B")
         assert record.eligible_markets == ("Chile", "Reino Unido")
         assert "TRY_CONVERT(float, REPLACE(" in sql
+        assert (
+            "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+            in sql
+        )
     elif metric == "total_stock":
         assert "MAX(x.[Fecha_Snapshot])" in sql
         assert record.snapshot_date == "2026-01-01T00:00:00"
@@ -574,10 +684,31 @@ def test_explicit_stock_periods():
         assert "MAX(" not in sql and period in bound
 
 
+def test_label_pages_require_and_bound_manufacture_date_window():
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_emitted_labels(label_number="L1", **WINDOW)
+    sql, params = conn.calls[-1]
+    assert (
+        "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+        in sql
+    )
+    assert params == (51, "L1", "2026-01-01", "2026-02-01")
+    anomaly_conn = Connection([])
+    anomaly_catalog, _ = source(anomaly_conn)
+    anomaly_catalog.fetch_label_anomalies(plant="CL01", **WINDOW)
+    sql, params = anomaly_conn.calls[-1]
+    assert (
+        "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+        in sql
+    )
+    assert params == (51, "CL01", "2026-01-01", "2026-02-01")
+
+
 def test_market_flags_require_affirmative_evidence():
     flags = (" Sí ", "PENDIENTE", "EN REVISION", "0", "NO", "", None, "?", "APTA", "2")
     catalog, _ = source(Connection([(None,) * 28 + flags]))
-    rows, _ = catalog.fetch_emitted_labels(lot="L1")
+    rows, _ = catalog.fetch_emitted_labels(lot="L1", **WINDOW)
     assert rows[0].eligible_markets == ("Chile", "Reino Unido")
 
 
@@ -645,6 +776,7 @@ def test_operational_window_required(method, start, end):
     ("fetch_dataset_freshness", {"datasets": ("vmb51", "arbitrary")}),
     ("fetch_pt_stock_anomalies", {}),
     ("fetch_label_anomalies", {}),
+    ("fetch_label_anomalies", dict(plant="CL01")),
     *(("fetch_pt_stock_anomalies", dict(plant="CL01", expiring_within_days=d))
       for d in (True, -1, 366, 1.5)),
 ])
@@ -675,8 +807,10 @@ def test_freshness_shared_cursor_and_null_markers():
      (None,) * 20 + (-1,) + (None,) * 8, ("42", PADDED, "2026-01-01", 30),
      "[Stock_Bloqueado] DESC, [Stock_Inspección] DESC, [Fecha_Caducidad] ASC, "
      "[Material] ASC, [Número_de_lote] ASC, [Centro] ASC, [Almacén] ASC"),
-    ("fetch_label_anomalies", dict(plant="CL01"), (None,) * 16 + ("R",) + (None,) * 21,
-     ("CL01",), "[Fe.fabricación] DESC, [N° Etiqueta] DESC, [Código SAP material] ASC, [Centro] ASC"),
+    ("fetch_label_anomalies", dict(plant="CL01", **WINDOW),
+     (None,) * 16 + ("R",) + (None,) * 21,
+     ("CL01", "2026-01-01", "2026-02-01"),
+     "[Fe.fabricación] DESC, [N° Etiqueta] DESC, [Código SAP material] ASC, [Centro] ASC"),
     ("fetch_shoplogix_downtime", dict(WINDOW, plant="CL", area="Line", machine="A%"),
      ("CL", "Line", "A", "cat", "reason", 3.5, 2, None, None),
      (*WINDOW.values(), "CL", "Line", "A%"), "SUM([api_duration]) DESC, SUM([api_occurences]) DESC, "
@@ -707,6 +841,10 @@ def test_diagnostic_pages(count, method, args, row, bound, ordering):
         assert "DATEADD(day, ?, [Fecha_Snapshot])" in sql
     elif method == "fetch_label_anomalies":
         assert record.restrictions == ("R",)
+        assert (
+            "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+            in sql
+        )
         assert sql.count("NOT IN") == 1 and "'emitida'" in sql
         for token in ("pend", "err", "rechaz", "bloq", "hold", "fail"):
             assert f"CHARINDEX('{token}', LOWER(LTRIM(RTRIM(ISNULL([Status de envío], ''))))) > 0" in sql
@@ -761,3 +899,23 @@ def test_freshness_rim_stock_uses_live_spanish_calmonth_column():
     records = source(conn)[0].fetch_dataset_freshness(datasets=("rim_stock",))
     assert records[0].latest_marker == "202612"
     assert "[Año_natural/Mes]" in conn.calls[-1][0]
+
+
+def test_freshness_isolates_dataset_query_error_and_redacts():
+    conn = Connection(Error("HY000 " + SECRET), [(date(2026, 1, 1),)])
+    records = source(conn)[0].fetch_dataset_freshness(datasets=("pt_stock", "oh08"))
+    assert [record.dataset for record in records] == ["pt_stock", "oh08"]
+    assert records[0].latest_marker is None and records[0].row_present is False
+    assert records[0].failure_code == "source_error"
+    assert records[1].latest_marker == "2026-01-01" and records[1].row_present is True
+    assert records[1].failure_code is None
+    assert SECRET not in repr(records)
+
+
+def test_freshness_isolates_timeout_as_source_timeout():
+    conn = Connection(Error("HYT00 " + SECRET), [(date(2026, 1, 1),)])
+    records = source(conn)[0].fetch_dataset_freshness(datasets=("pt_stock", "oh08"))
+    assert records[0].failure_code == "source_timeout"
+    assert records[0].latest_marker is None and records[0].row_present is False
+    assert records[1].latest_marker == "2026-01-01"
+    assert SECRET not in repr(records)

@@ -134,7 +134,8 @@ def test_validate_stock_anomalies_request_cost_guard_and_canonical_fields():
 
 def test_validate_label_anomalies_request_cost_guard_and_canonical_fields():
     result = validate_label_anomalies_request(
-        "a060", "00010012345", "LOT-1", "40001234", 25
+        "a060", "00010012345", "LOT-1", "40001234", 25,
+        "2026-01-01", "2026-02-01",
     )
     assert result == {
         "plant": "A060",
@@ -142,6 +143,8 @@ def test_validate_label_anomalies_request_cost_guard_and_canonical_fields():
         "lot": "LOT-1",
         "work_order": "40001234",
         "max_rows": 25,
+        "window_start": "2026-01-01",
+        "window_end": "2026-02-01",
     }
     assert _error_code(
         lambda: validate_label_anomalies_request(None, None, None, None, 50)
@@ -155,6 +158,29 @@ def test_validate_label_anomalies_request_cost_guard_and_canonical_fields():
     assert _error_code(
         lambda: validate_label_anomalies_request("A060", None, None, "WO;1", 50)
     ) == "invalid_order_number"
+    assert _error_code(
+        lambda: validate_label_anomalies_request("A060", None, None, None, 50)
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            "A060", None, None, None, 50, "2026-01-01", None
+        )
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            "A060", None, None, None, 50, "2026-02-01", "2026-01-01"
+        )
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            "A060", None, None, None, 50, "2026-01-01", "2026-07-01"
+        )
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            None, None, None, None, 50, "2026-01-01", "2026-02-01"
+        )
+    ) == "unbounded_query"
 
 
 def test_validate_downtime_pm_request_explicit_window_and_filters():
@@ -749,12 +775,26 @@ def test_demo_diagnostic_methods_honor_filters_and_truncation():
     assert exc.value.code == "unbounded_query"
 
     label_rows, label_truncated = catalog.fetch_label_anomalies(
-        plant="a060", max_rows=10
+        plant="a060", max_rows=10,
+        window_start="2026-01-01", window_end="2026-02-01",
     )
     assert label_rows and label_truncated is False
     with pytest.raises(SynapseQueryError) as exc:
         catalog.fetch_label_anomalies()
     assert exc.value.code == "unbounded_query"
+    with pytest.raises(SynapseQueryError) as exc:
+        catalog.fetch_label_anomalies(plant="a060")
+    assert exc.value.code == "invalid_window"
+    boundary, _ = catalog.fetch_label_anomalies(
+        plant="A061", max_rows=10,
+        window_start="2026-01-08", window_end="2026-01-09",
+    )
+    assert [row.manufacture_date for row in boundary] == ["2026-01-08"]
+    end_excluded, _ = catalog.fetch_label_anomalies(
+        plant="A061", max_rows=10,
+        window_start="2026-01-01", window_end="2026-01-08",
+    )
+    assert end_excluded == ()
 
     downtime, downtime_truncated = catalog.fetch_shoplogix_downtime(
         window_start="2026-01-01",
@@ -845,5 +885,62 @@ def test_demo_labels_filter_then_order_before_cap(monkeypatch):
         row("2026-01-12", "4", "SHIPPED"), row("2026-01-11", "1"),
         row("2026-01-11", "2"), row("2026-01-10", "3"),
     ))
-    (first,), more = DemoCatalog().fetch_label_anomalies(plant="A060", max_rows=1)
+    (first,), more = DemoCatalog().fetch_label_anomalies(
+        plant="A060", max_rows=1,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert first.label_number == "2" and more
+
+
+def test_freshness_parses_datetime_markers():
+    records = [
+        DatasetFreshnessRecord("vmb51", "IND.vMB51", "2026-01-30T12:00:00", "date", True),
+        DatasetFreshnessRecord("pt_stock", "BW.Stock", "2026-01-30 08:15:00", "date", True),
+    ]
+    payload = format_freshness_response(
+        records=records, reference_date=date(2026, 2, 1), demo=False
+    )
+    by_dataset = {item["dataset"]: item for item in payload["datasets"]}
+    assert by_dataset["vmb51"]["state"] == "fresh"
+    assert by_dataset["vmb51"]["age_days"] == 2
+    assert by_dataset["pt_stock"]["state"] == "fresh"
+    assert by_dataset["pt_stock"]["age_days"] == 2
+
+
+@pytest.mark.parametrize("marker", ["2026-1-30", "2026-01-30Tbad"])
+def test_freshness_rejects_malformed_date_markers(marker):
+    record = DatasetFreshnessRecord("vmb51", "IND.vMB51", marker, "date", True)
+    payload = format_freshness_response(
+        records=[record], reference_date=date(2026, 2, 1), demo=False
+    )
+    assert payload["datasets"][0]["state"] == "empty_or_unavailable"
+
+
+def test_freshness_records_failure_code_unavailable_and_status():
+    failed = DatasetFreshnessRecord(
+        "pt_stock", "BW.Stock", None, "date", False, "source_error"
+    )
+    healthy = DatasetFreshnessRecord(
+        "vmb51", "IND.vMB51", "2026-01-30", "date", True
+    )
+    payload = format_freshness_response(
+        records=[failed, healthy], reference_date=date(2026, 2, 1), demo=False
+    )
+    by_dataset = {item["dataset"]: item for item in payload["datasets"]}
+    assert by_dataset["pt_stock"]["state"] == "unavailable"
+    assert by_dataset["pt_stock"]["failure_code"] == "source_error"
+    assert payload["status"] == "ok"
+    assert payload["summary_by_state"]["unavailable"]["count"] == 1
+
+    all_down = format_freshness_response(
+        records=[
+            DatasetFreshnessRecord(
+                "pt_stock", "BW.Stock", None, "date", False, "source_timeout"
+            ),
+            DatasetFreshnessRecord("vmb51", "IND.vMB51", None, "date", False),
+        ],
+        reference_date=date(2026, 2, 1),
+        demo=False,
+    )
+    assert all_down["status"] == "no_matching_evidence"
+    assert all_down["summary_by_state"]["unavailable"]["count"] == 1

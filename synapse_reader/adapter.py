@@ -28,11 +28,12 @@ from .inventory_labels import (
     validate_labels_request,
 )
 from .master_trace import (
-    MAX_MATERIAL_WINDOW_DAYS, normalize_sap_material_id, pad_sap_material_id,
-    validate_material_ids, validate_lot_code,
+    normalize_sap_material_id, pad_sap_material_id,
+    validate_material_ids,
     validate_order_number as validate_order_number,
     validate_plant_code as validate_plant_code,
-    validate_date_window, validate_max_rows, validate_order_status_request,
+    validate_max_rows, validate_oh08_window, validate_order_status_request,
+    validate_lot_trace_request, validate_pt_lot_summary_request,
 )
 from .catalog import (
     LIVE_ALIAS, validate_object_name, validate_pagination, validate_query_fragment,
@@ -666,9 +667,7 @@ class SynapseCatalog(CatalogSource):
             value for mid in validate_material_ids(material_ids)
             for value in (pad_sap_material_id(mid), mid)
         ))
-        dates = validate_date_window(window_start, window_end, max_days=MAX_MATERIAL_WINDOW_DAYS)
-        if dates[0] is None:
-            raise SynapseQueryError("invalid_window", "OH08 requires a date window")
+        dates = validate_oh08_window(window_start, window_end)
         placeholders = ", ".join("?" for _ in ids)
         sql = f"""
             SELECT TOP (?) [Material], COUNT(*), MIN([Fecha_de_contabilización]),
@@ -727,17 +726,20 @@ class SynapseCatalog(CatalogSource):
                              window_end=None, max_rows=50
                              ) -> tuple[tuple[PtLotSummaryRecord, ...], bool]:
         self._require_live()
+        request = validate_pt_lot_summary_request(
+            lot, material_id, window_start, window_end, max_rows
+        )
         filters, params = [], []
-        if lot is not None:
+        if request["lot"] is not None:
             filters.append("[Lote producción final] = ?")
-            params.append(validate_lot_code(lot))
-        elif material_id is None or window_start is None:
-            raise SynapseQueryError("missing_filter", "Lot or material with date window required")
-        if material_id is not None:
+            params.append(request["lot"])
+        if request["material_id"] is not None:
             filters.append("[Material] = ?")
-            params.append(int(normalize_sap_material_id(material_id)))
-        dates = validate_date_window(window_start, window_end, max_days=180)
-        _add_dates(filters, params, "[Fecha de contabilización]", *dates)
+            params.append(int(request["material_id"]))
+        _add_dates(
+            filters, params, "[Fecha de contabilización]",
+            request["window_start"], request["window_end"],
+        )
         sql = f"""
             SELECT TOP (?) [Lote producción final], CAST([Material] AS varchar(30)),
                 MAX([Material_T]), [CentroSAP], MAX([Planta_Elaboradora]), MAX([Producto]),
@@ -749,35 +751,79 @@ class SynapseCatalog(CatalogSource):
             GROUP BY [Lote producción final], [Material], [CentroSAP], [CMV]
             ORDER BY MAX([Fecha de contabilización]) DESC, [Lote producción final] DESC
         """
-        return self._trace_page(sql, params, max_rows, PtLotSummaryRecord, (18, 19), (20,))
+        return self._trace_page(
+            sql, params, request["max_rows"], PtLotSummaryRecord, (18, 19), (20,)
+        )
 
-    def fetch_lot_accounting(self, *, lot: str, max_rows: int = 50
+    def fetch_lot_accounting(self, *, lot: str, window_start: str | None = None,
+                             window_end: str | None = None, max_rows: int = 50
                              ) -> tuple[tuple[LotAccountingRecord, ...], bool]:
         self._require_live()
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
         sql = """
             SELECT TOP (?) [Lote producción final], [Centro SAP], [PRODUCTO], [CodContable],
                 [Tipo_de Lote], [Minimo], [Maximo], [Fecha creación de Lote],
                 [Fecha de contabilización], [Fecha Etiquetado], [Kilos], [Cajas]
-            FROM [IND].[vContabilizacionLotes] WHERE [Lote producción final] = ?
+            FROM [IND].[vContabilizacionLotes]
+            WHERE [Lote producción final] = ?
+              AND [Fecha de contabilización] >= CAST(? AS date)
+              AND [Fecha de contabilización] < CAST(? AS date)
             ORDER BY [Fecha de contabilización] DESC
         """
-        return self._trace_page(sql, (validate_lot_code(lot),), max_rows, LotAccountingRecord, (10, 11))
+        params = (
+            request["lot"], request["window_start"], request["window_end"]
+        )
+        return self._trace_page(
+            sql, params, request["max_rows"], LotAccountingRecord, (10, 11)
+        )
 
-    def fetch_harvest_f5(self, *, lot: str, max_rows: int = 50
+    def fetch_harvest_f5(self, *, lot: str, window_start: str | None = None,
+                         window_end: str | None = None, max_rows: int = 50
                          ) -> tuple[tuple[HarvestF5Record, ...], bool]:
         self._require_live()
-        lot = validate_lot_code(lot)
-        sql = """
-            SELECT TOP (?) [Id], [LoteTrazable], [DescTipoLote], [NombrePlantaE], [NombreEsp],
-                [DescProd], [NombreCentroC], [JaulasLote], [NroF5], [FechaCosecha], [FechaIngPta],
-                [LotesOrig], [CertGgn], [CertAsc], [CertBap], [DescCalidad], [DescCalibre],
-                TRY_CONVERT(float, REPLACE([NroPiezas], ',', '.')),
-                TRY_CONVERT(float, REPLACE([Kilos], ',', '.')),
-                TRY_CONVERT(float, REPLACE([PorcRendimiento], ',', '.'))
-            FROM [IND].[AquainSAP_BASE_MM_CONSOLIDADO]
-            WHERE [LoteTrazable] = ? OR [LoteTrazableF5] = ? ORDER BY [Id] DESC
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
+        outer_columns = (
+            "[Id], [LoteTrazable], [DescTipoLote], [NombrePlantaE], [NombreEsp], "
+            "[DescProd], [NombreCentroC], [JaulasLote], [NroF5], [FechaCosecha], "
+            "[FechaIngPta], [LotesOrig], [CertGgn], [CertAsc], [CertBap], "
+            "[DescCalidad], [DescCalibre], [NroPiezas], [Kilos], [PorcRendimiento]"
+        )
+        columns = (
+            "[Id], [LoteTrazable], [DescTipoLote], [NombrePlantaE], [NombreEsp], "
+            "[DescProd], [NombreCentroC], [JaulasLote], [NroF5], [FechaCosecha], "
+            "[FechaIngPta], [LotesOrig], [CertGgn], [CertAsc], [CertBap], "
+            "[DescCalidad], [DescCalibre], "
+            "TRY_CONVERT(float, REPLACE([NroPiezas], ',', '.')) AS [NroPiezas], "
+            "TRY_CONVERT(float, REPLACE([Kilos], ',', '.')) AS [Kilos], "
+            "TRY_CONVERT(float, REPLACE([PorcRendimiento], ',', '.')) AS [PorcRendimiento]"
+        )
+        sql = f"""
+            SELECT TOP (?) {outer_columns} FROM (
+                SELECT {columns}
+                FROM [IND].[AquainSAP_BASE_MM_CONSOLIDADO]
+                WHERE [LoteTrazable] = ?
+                  AND [FechaCosecha] >= CAST(? AS date)
+                  AND [FechaCosecha] < CAST(? AS date)
+                UNION ALL
+                SELECT {columns}
+                FROM [IND].[AquainSAP_BASE_MM_CONSOLIDADO]
+                WHERE [LoteTrazableF5] = ?
+                  AND ([LoteTrazable] IS NULL OR [LoteTrazable] <> ?)
+                  AND [FechaCosecha] >= CAST(? AS date)
+                  AND [FechaCosecha] < CAST(? AS date)
+            ) AS bounded
+            ORDER BY [Id] DESC
         """
-        return self._trace_page(sql, (lot, lot), max_rows, HarvestF5Record, (17, 18, 19), (0,))
+        lot_code = request["lot"]
+        start, end = request["window_start"], request["window_end"]
+        params = (lot_code, start, end, lot_code, lot_code, start, end)
+        return self._trace_page(
+            sql, params, request["max_rows"], HarvestF5Record, (17, 18, 19), (0,)
+        )
 
     def fetch_mb51_summary(self, *, view_scope, window_start, window_end, material_id=None,
                            lot=None, plant=None, storage_location=None, movement_type=None,
@@ -919,17 +965,24 @@ class SynapseCatalog(CatalogSource):
         return self._trace_page(sql, params, max_rows, RimStockRecord, (6, 7))
 
     def fetch_emitted_labels(self, *, label_number=None, lot=None, sap_lot=None,
-                             material_id=None, work_order=None, plant=None, max_rows=50
+                             material_id=None, work_order=None, plant=None, max_rows=50,
+                             window_start=None, window_end=None
                              ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
         self._require_live()
-        request = validate_labels_request(label_number, lot, sap_lot, material_id,
-                                          work_order, plant, max_rows)
+        request = validate_labels_request(
+            label_number, lot, sap_lot, material_id, work_order, plant,
+            max_rows, window_start, window_end,
+        )
         return self._label_page(request, max_rows)
 
     def fetch_label_anomalies(self, *, plant=None, material_id=None, lot=None, work_order=None,
-                              max_rows=50) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
+                              max_rows=50, window_start=None, window_end=None
+                              ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
         self._require_live()
-        request = validate_label_anomalies_request(plant, material_id, lot, work_order, max_rows)
+        request = validate_label_anomalies_request(
+            plant, material_id, lot, work_order, max_rows,
+            window_start, window_end,
+        )
         return self._label_page(request, max_rows, anomalies=True)
 
     def _label_page(self, request, max_rows, *, anomalies=False):
@@ -940,6 +993,13 @@ class SynapseCatalog(CatalogSource):
             ("[Orden Trabajo]", "work_order"),
             ("[Centro]", "plant"),
         ))
+        filters = [where] if where else []
+        params = list(params)
+        _add_dates(
+            filters, params, "[Fe.fabricación]",
+            request["window_start"], request["window_end"],
+        )
+        where = " AND ".join(filters)
         order = "[N° Etiqueta] ASC"
         if anomalies:
             restrictions = " OR ".join(
@@ -995,21 +1055,37 @@ class SynapseCatalog(CatalogSource):
             for key in datasets:
                 name, kind, sql = _FRESHNESS[key]
                 try:
-                    cursor.execute(sql)
-                    marker = cursor.fetchone()[0]
+                    try:
+                        cursor.execute(sql)
+                        marker = cursor.fetchone()[0]
+                    except Exception as error:
+                        fallback = _FRESHNESS_FALLBACKS.get(key)
+                        if (
+                            fallback is None
+                            or odbc_error is None
+                            or not isinstance(error, odbc_error)
+                            or _is_timeout(error)
+                        ):
+                            raise
+                        name, fallback_sql = fallback
+                        cursor.execute(fallback_sql)
+                        marker = cursor.fetchone()[0]
+                    records.append(
+                        DatasetFreshnessRecord(
+                            key, name, _text(marker), kind, marker is not None
+                        )
+                    )
                 except Exception as error:
-                    fallback = _FRESHNESS_FALLBACKS.get(key)
-                    if (
-                        fallback is None
-                        or odbc_error is None
-                        or not isinstance(error, odbc_error)
-                        or _is_timeout(error)
-                    ):
+                    if odbc_error is None or not isinstance(error, odbc_error):
                         raise
-                    name, fallback_sql = fallback
-                    cursor.execute(fallback_sql)
-                    marker = cursor.fetchone()[0]
-                records.append(DatasetFreshnessRecord(key, name, _text(marker), kind, marker is not None))
+                    failure_code = (
+                        "source_timeout" if _is_timeout(error) else "source_error"
+                    )
+                    records.append(
+                        DatasetFreshnessRecord(
+                            key, name, None, kind, False, failure_code
+                        )
+                    )
         return tuple(records)
 
     def _operational_request(self, start, end, source, **filters):

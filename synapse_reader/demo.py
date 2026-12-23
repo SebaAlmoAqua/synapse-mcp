@@ -51,16 +51,14 @@ from .inventory_labels import (
     validate_rim_stock_request,
 )
 from .master_trace import (
-    MAX_MATERIAL_WINDOW_DAYS,
-    MAX_ORDER_WINDOW_DAYS,
     MAX_ROWS_LIMIT,
     normalize_sap_material_id,
-    validate_date_window,
-    validate_lot_code,
+    validate_lot_trace_request,
     validate_material_ids,
     validate_max_rows,
-    validate_order_number,
-    validate_plant_code,
+    validate_oh08_window,
+    validate_order_status_request,
+    validate_pt_lot_summary_request,
 )
 
 _SCHEMA_ORDER = {schema: index for index, schema in enumerate(ALLOWED_SCHEMAS)}
@@ -1087,18 +1085,13 @@ class DemoCatalog:
         window_end: str,
     ) -> tuple[Oh08SummaryRecord, ...]:
         canonical_ids = validate_material_ids(material_ids)
-        validate_date_window(
-            window_start,
-            window_end,
-            max_days=MAX_MATERIAL_WINDOW_DAYS,
-            default_days=None,
-        )
+        start, end = validate_oh08_window(window_start, window_end)
         requested = set(canonical_ids)
         return tuple(
             record
             for record in _OH08_FIXTURES
             if record.material_id in requested
-            and _in_window(window_start, window_end, record.posting_date_min, record.posting_date_max)
+            and _in_window(start, end, record.posting_date_min, record.posting_date_max)
         )
 
     def fetch_order_status(
@@ -1111,21 +1104,22 @@ class DemoCatalog:
         window_end: str | None = None,
         max_rows: int = 50,
     ) -> tuple[tuple[OrderStatusRecord, ...], bool]:
-        order_code = validate_order_number(order_number)
-        material_code = (
-            None if material_id is None else normalize_sap_material_id(material_id)
-        )
-        plant_code = validate_plant_code(plant)
-        validate_date_window(
+        request = validate_order_status_request(
+            order_number,
+            material_id,
+            plant,
             window_start,
             window_end,
-            max_days=MAX_ORDER_WINDOW_DAYS,
-            default_days=None,
+            max_rows=max_rows,
         )
-        limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        order_code = request["order_number"]
+        material_code = request["material_id"]
+        plant_code = request["plant"]
         matched: list[OrderStatusRecord] = []
         for record in _ORDER_FIXTURES:
-            if not _in_window(window_start, window_end, record.posting_date):
+            if not _in_window(
+                request["window_start"], request["window_end"], record.posting_date
+            ):
                 continue
             if order_code is not None and record.order_number != order_code:
                 continue
@@ -1137,7 +1131,7 @@ class DemoCatalog:
                 continue
             matched.append(record)
         matched.sort(key=lambda item: (item.posting_date or "", item.order_number), reverse=True)
-        return _bounded(matched, limit)
+        return _bounded(matched, request["max_rows"])
 
     def fetch_plan_compliance(
         self,
@@ -1149,21 +1143,23 @@ class DemoCatalog:
         window_end: str | None = None,
         max_rows: int = 50,
     ) -> tuple[tuple[PlanComplianceRecord, ...], bool]:
-        order_code = validate_order_number(order_number)
-        material_code = (
-            None if material_id is None else normalize_sap_material_id(material_id)
-        )
-        plant_code = validate_plant_code(plant)
-        validate_date_window(
+        request = validate_order_status_request(
+            order_number,
+            material_id,
+            plant,
             window_start,
             window_end,
-            max_days=MAX_ORDER_WINDOW_DAYS,
-            default_days=None,
+            max_rows=max_rows,
         )
-        limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        order_code = request["order_number"]
+        material_code = request["material_id"]
+        plant_code = request["plant"]
         matched: list[PlanComplianceRecord] = []
         for record in _PLAN_FIXTURES:
-            if not _in_window(window_start, window_end, record.posting_date_min, record.posting_date_max):
+            if not _in_window(
+                request["window_start"], request["window_end"],
+                record.posting_date_min, record.posting_date_max,
+            ):
                 continue
             if order_code is not None and record.order_number != order_code:
                 continue
@@ -1176,7 +1172,7 @@ class DemoCatalog:
             matched.append(record)
         matched.sort(key=lambda item: (item.posting_date_max or "", item.order_number or ""),
                      reverse=True)
-        return _bounded(matched, limit)
+        return _bounded(matched, request["max_rows"])
 
     def fetch_pt_lot_summary(
         self,
@@ -1187,53 +1183,76 @@ class DemoCatalog:
         window_end: str | None = None,
         max_rows: int = 50,
     ) -> tuple[tuple[PtLotSummaryRecord, ...], bool]:
-        lot_code = None if lot is None else validate_lot_code(lot)
-        material_code = (
-            None if material_id is None else normalize_sap_material_id(material_id)
+        request = validate_pt_lot_summary_request(
+            lot, material_id, window_start, window_end, max_rows
         )
-        validate_date_window(
-            window_start,
-            window_end,
-            max_days=MAX_MATERIAL_WINDOW_DAYS,
-            default_days=None,
-        )
-        limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        lot_code = request["lot"]
+        material_code = request["material_id"]
         matched = [
             record
             for record in _PT_FIXTURES
             if (lot_code is None or record.lot == lot_code)
-            and _in_window(window_start, window_end, record.posting_date_min, record.posting_date_max)
+            and _in_window(
+                request["window_start"], request["window_end"],
+                record.posting_date_min, record.posting_date_max,
+            )
             and (
                 material_code is None
                 or _record_material_matches(record.material_id, material_code)
             )
         ]
         matched.sort(key=lambda item: (item.posting_date_max or "", item.lot), reverse=True)
-        return _bounded(matched, limit)
+        return _bounded(matched, request["max_rows"])
 
     def fetch_lot_accounting(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[LotAccountingRecord, ...], bool]:
-        lot_code = validate_lot_code(lot)
-        limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
         matched = [
-            record for record in _ACCOUNTING_FIXTURES if record.lot == lot_code
+            record
+            for record in _ACCOUNTING_FIXTURES
+            if record.lot == request["lot"]
+            and _in_window(
+                request["window_start"],
+                request["window_end"],
+                record.posting_date,
+            )
         ]
         matched.sort(key=lambda item: (item.min_date or "", item.posting_date or ""))
-        return _bounded(matched, limit)
+        return _bounded(matched, request["max_rows"])
 
     def fetch_harvest_f5(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[HarvestF5Record, ...], bool]:
-        lot_code = validate_lot_code(lot)
-        limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
         matched = [
-            record for record in _HARVEST_F5_FIXTURES if record.lot_traceable == lot_code
+            record
+            for record in _HARVEST_F5_FIXTURES
+            if record.lot_traceable == request["lot"]
+            and _in_window(
+                request["window_start"],
+                request["window_end"],
+                record.harvest_date,
+            )
         ]
         matched.sort(
             key=lambda item: (item.harvest_date or "", item.record_id or 0)
         )
-        return _bounded(matched, limit)
+        return _bounded(matched, request["max_rows"])
 
     def _mb51_detail_rows(
         self,
@@ -1519,9 +1538,13 @@ class DemoCatalog:
         work_order: str | None = None,
         plant: str | None = None,
         max_rows: int = 50,
+        window_start: str | None = None,
+        window_end: str | None = None,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
-        request = validate_labels_request(label_number, lot, sap_lot, material_id,
-                                          work_order, plant, max_rows)
+        request = validate_labels_request(
+            label_number, lot, sap_lot, material_id, work_order, plant,
+            max_rows, window_start, window_end,
+        )
         label_code = request["label_number"]
         lot_code = request["lot"]
         sap_code = request["sap_lot"]
@@ -1541,6 +1564,10 @@ class DemoCatalog:
             )
             and (work_code is None or record.work_order == work_code)
             and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and _in_window(
+                request["window_start"], request["window_end"],
+                record.manufacture_date,
+            )
         ]
         matched.sort(key=lambda item: item.label_number or "")
         return _bounded(matched, limit)
@@ -1603,9 +1630,12 @@ class DemoCatalog:
         lot: str | None = None,
         work_order: str | None = None,
         max_rows: int = 50,
+        window_start: str | None = None,
+        window_end: str | None = None,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
         request = validate_label_anomalies_request(
-            plant, material_id, lot, work_order, max_rows
+            plant, material_id, lot, work_order, max_rows,
+            window_start, window_end,
         )
         plant_code = request["plant"]
         material_code = request["material_id"]
@@ -1622,6 +1652,10 @@ class DemoCatalog:
             )
             and (work_code is None or record.work_order == work_code)
             and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and _in_window(
+                request["window_start"], request["window_end"],
+                record.manufacture_date,
+            )
             and classify_label_anomaly_codes(record)
         ]
         # Stable sorts apply the least significant SQL ordering keys first.

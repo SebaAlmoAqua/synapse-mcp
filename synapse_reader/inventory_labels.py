@@ -45,6 +45,7 @@ from .master_trace import (
 )
 
 MAX_SQL_TEXT_LENGTH = 100_000
+MAX_LABELS_WINDOW_DAYS = 180
 
 _STORAGE_RE = re.compile(r"[A-Za-z0-9_-]{1,16}")
 _MOVEMENT_RE = re.compile(r"[A-Za-z0-9]{1,8}")
@@ -89,6 +90,14 @@ _FORBIDDEN_KEYWORDS = frozenset(
         "EXECUTE",
         "GRANT",
         "REVOKE",
+        "OPENROWSET",
+        "OPENQUERY",
+        "OPENDATASOURCE",
+        "DENY",
+        "DBCC",
+        "BACKUP",
+        "RESTORE",
+        "WAITFOR",
     }
 )
 _PT_TOTAL_FIELDS = (
@@ -353,6 +362,24 @@ def validate_rim_stock_request(
     }
 
 
+def validate_label_window(
+    window_start: object, window_end: object
+) -> tuple[str, str]:
+    """Validate the required bounded half-open manufacture-date window."""
+    start, end = validate_date_window(
+        window_start,
+        window_end,
+        max_days=MAX_LABELS_WINDOW_DAYS,
+        default_days=None,
+    )
+    if start is None or end is None:
+        raise SynapseQueryError(
+            "invalid_window",
+            "window_start and window_end are required for emitted-label queries",
+        )
+    return start, end
+
+
 def validate_labels_request(
     label_number: object = None,
     lot: object = None,
@@ -361,6 +388,8 @@ def validate_labels_request(
     work_order: object = None,
     plant: object = None,
     max_rows: object = 50,
+    window_start: object = None,
+    window_end: object = None,
 ) -> dict[str, Any]:
     """Validate emitted-label filters and enforce the serverless cost guard."""
     label_code = validate_label_number(label_number)
@@ -387,6 +416,7 @@ def validate_labels_request(
             "Provide at least one label filter: label_number, lot, sap_lot, "
             "material_id, or work_order",
         )
+    start, end = validate_label_window(window_start, window_end)
     return {
         "label_number": label_code,
         "lot": lot_code,
@@ -395,6 +425,8 @@ def validate_labels_request(
         "work_order": work_code,
         "plant": plant_code,
         "max_rows": rows,
+        "window_start": start,
+        "window_end": end,
     }
 
 
@@ -674,6 +706,8 @@ def format_labels_response(
     records: Sequence[EmittedLabelRecord],
     truncated: bool,
     demo: bool,
+    window_start: str | None = None,
+    window_end: str | None = None,
 ) -> dict[str, Any]:
     """Shape a bounded emitted-label lookup response."""
     total_net_weight = _sum_attr(records, "net_weight_kg")
@@ -703,6 +737,8 @@ def format_labels_response(
     return {
         "status": status,
         "demo": bool(demo),
+        "window_start": window_start,
+        "window_end": window_end,
         "filters": dict(filters),
         "truncated": bool(truncated),
         "total_labels": len(records),
@@ -772,6 +808,31 @@ def _projection_star(level):
     return False
 
 
+def _disallowed_table_reference(level, start):
+    """Fail closed on malformed or disallowed dotted table references."""
+    if start >= len(level):
+        return False
+    if level[start] == ("symbol", "."):
+        return True
+    if level[start][0] not in {"word", "identifier"}:
+        return False
+    parts = []
+    pos = start
+    while True:
+        if pos >= len(level) or level[pos][0] not in {"word", "identifier"}:
+            return True
+        parts.append(level[pos][1])
+        pos += 1
+        if pos >= len(level) or level[pos] != ("symbol", "."):
+            break
+        pos += 1
+        if pos >= len(level) or level[pos] == ("symbol", "."):
+            return True
+    if len(parts) > 3:
+        return True
+    return len(parts) >= 2 and parts[-2].upper() not in ALLOWED_SCHEMAS
+
+
 def _has_disallowed_schema(level):
     in_from = False
     for i, (kind, value) in enumerate(level):
@@ -781,14 +842,7 @@ def _has_disallowed_schema(level):
             in_from = value != "INTO"
         elif not (in_from and (kind, value) == ("symbol", ",")):
             continue
-        pos = i + 1
-        parts = []
-        while pos < len(level) and level[pos][0] in {"word", "identifier"}:
-            parts.append(level[pos][1])
-            if pos + 1 >= len(level) or level[pos + 1] != ("symbol", "."):
-                break
-            pos += 2
-        if len(parts) >= 2 and parts[-2].upper() not in ALLOWED_SCHEMAS:
+        if _disallowed_table_reference(level, i + 1):
             return True
     return False
 
@@ -892,6 +946,9 @@ def analyze_sql_contract(
         and "non_allowed_schema_reference" not in findings
         and "forbidden_like_escape" not in findings
         and "forbidden_pii_column" not in findings
+        and "missing_where_clause" not in findings
+        and "missing_row_cap_or_group_by" not in findings
+        and "select_star_warning" not in findings
     )
     return {
         "status": "ok",

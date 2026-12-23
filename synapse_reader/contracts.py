@@ -545,6 +545,7 @@ class DatasetFreshnessRecord:
     latest_marker: str | None = None
     marker_kind: str = "date"
     row_present: bool = False
+    failure_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -675,11 +676,21 @@ class CatalogSource(Protocol):
     ) -> tuple[tuple[PtLotSummaryRecord, ...], bool]: ...
 
     def fetch_lot_accounting(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[LotAccountingRecord, ...], bool]: ...
 
     def fetch_harvest_f5(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[HarvestF5Record, ...], bool]: ...
 
     def fetch_mb51_summary(
@@ -745,6 +756,8 @@ class CatalogSource(Protocol):
         work_order: str | None = None,
         plant: str | None = None,
         max_rows: int = 50,
+        window_start: str,
+        window_end: str,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]: ...
 
     def operational_logs_available(self) -> bool: ...
@@ -771,6 +784,8 @@ class CatalogSource(Protocol):
         lot: str | None = None,
         work_order: str | None = None,
         max_rows: int = 50,
+        window_start: str,
+        window_end: str,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]: ...
 
     def fetch_shoplogix_downtime(

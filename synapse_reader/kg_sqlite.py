@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import stat
+import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -121,6 +122,27 @@ def _cleanup(paths: Sequence[Path]) -> None:
             path.unlink()
         except OSError:
             pass
+
+
+# ponytail: quick_check enforced on write only; add read-side check if corruption budget requires it
+def _quick_check_database(connection: sqlite3.Connection) -> list[tuple[str, ...]]:
+    """Run PRAGMA quick_check before publishing a temp snapshot."""
+    rows = [tuple(row) for row in connection.execute("PRAGMA quick_check").fetchall()]
+    if rows != [("ok",)]:
+        raise GraphStoreError("source_error", "Knowledge graph store is unwritable")
+    return rows
+
+
+def _replace_atomically(src: Path, dst: Path, retries: int = 5) -> None:
+    """Retry os.replace on transient Windows PermissionError locks."""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def _meta_rows(meta: GraphSnapshotMeta) -> tuple[tuple[str, str], ...]:
@@ -251,9 +273,10 @@ def write_graph_snapshot(
                 field_rows,
             )
             db.execute("COMMIT")
+            _quick_check_database(db)
 
         _cleanup([path for path in temp_paths if path != temp_sqlite and path != temp_manifest])
-        os.replace(temp_sqlite, sqlite_path)
+        _replace_atomically(temp_sqlite, sqlite_path)
 
         manifest = {
             "schema_version": meta.schema_version,
@@ -268,7 +291,7 @@ def write_graph_snapshot(
             handle.write(json.dumps(manifest, ensure_ascii=True, separators=(",", ":")))
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_manifest, manifest_path)
+        _replace_atomically(temp_manifest, manifest_path)
         return sqlite_path, manifest_path
     except GraphStoreError:
         _cleanup(temp_paths)

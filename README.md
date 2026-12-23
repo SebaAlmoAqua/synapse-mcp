@@ -106,6 +106,20 @@ flowchart LR
 All tools validate caller-supplied parameters before accessing any catalog
 source and return typed error payloads for invalid input.
 
+### MCP tool annotations and error payloads
+
+Every tool declares MCP `ToolAnnotations` in one of three groups: sixteen
+database read-only tools (`readOnlyHint: true`, `openWorldHint: true`), seven
+local read-only tools (contract analyzer, memory/playbook search, and the four
+Knowledge Graph tools; `readOnlyHint: true`, `openWorldHint: false`), and two
+local append-only tools (`synapse_memory_record`, `synapse_playbook_record`;
+`readOnlyHint: false`). All tools set `destructiveHint: false`. Error
+responses preserve the full typed payload: when a result dict carries an
+`error` key or an error status (`source_timeout`, `source_unavailable`,
+`source_error`, ...), the MCP layer returns it as `isError=true` with the
+complete JSON payload as text content, so callers receive the same structured
+fields as successful responses rather than a bare error string.
+
 ### `synapse_catalog_status()`
 
 Reports catalog source status and mode (`demo`, `live`, or `unavailable`),
@@ -157,14 +171,22 @@ explicit `window_start`/`window_end` window of at most 90 days; completely
 unbounded requests return `error: "unbounded_query"`. `max_rows` must be an
 integer from 1 to 100 and truncation is reported via `truncated`.
 
-### `synapse_lot_trace(lot, include_harvest_f5=True, max_rows=50)`
+### `synapse_lot_trace(lot, window_start, window_end, include_harvest_f5=True, max_rows=50)`
 
 Traces one validated lot across PT summary, lot accounting, and harvest F5
-evidence. Aggregates PT and accounting kilos/cases, deduplicates GGN/ASC/BAP
-certifications, lists farm centers and cages, and reports `missing_pt_evidence`,
-`missing_accounting_evidence`, `missing_harvest_f5_evidence`, and
-`kilos_variance_pt_vs_accounting` when PT and accounting kilos differ by more
-than 1.0. `max_rows` bounds every source read from 1 to 100.
+evidence. Both `window_start` and `window_end` are mandatory strict ISO dates
+forming a half-open window (`window_start` inclusive, `window_end` exclusive)
+of at most 180 days; an omitted, partial, or over-cap window returns
+`error: "invalid_window"`. Aggregates PT and accounting kilos/cases,
+deduplicates GGN/ASC/BAP certifications, lists farm centers and cages, and
+reports `missing_pt_evidence`, `missing_accounting_evidence`,
+`missing_harvest_f5_evidence`, and `kilos_variance_pt_vs_accounting` when PT
+and accounting kilos differ by more than 1.0. When `include_harvest_f5=true`,
+the harvest F5 read runs one bounded two-branch `UNION ALL` query: branch one
+matches `[LoteTrazable] = lot`, branch two matches `[LoteTrazableF5] = lot`
+with `[LoteTrazable]` null or different, both bounded by the same half-open
+`[FechaCosecha]` window and `TOP (max_rows + 1)` cap. `max_rows` bounds every
+source read from 1 to 100.
 
 ### `synapse_product_360(material_id, window_start=None, window_end=None)`
 
@@ -211,10 +233,14 @@ closed on mixed base units: when surviving rows for a material mix `base_uom`,
 `None`, and finding `mixed_base_uom` is emitted. Truncation is reported via
 `truncated` and `results_truncated`.
 
-### `synapse_labels_lookup(label_number=None, lot=None, sap_lot=None, material_id=None, work_order=None, plant=None, max_rows=50)`
+### `synapse_labels_lookup(label_number=None, lot=None, sap_lot=None, material_id=None, work_order=None, plant=None, window_start, window_end, max_rows=50)`
 
 Looks up bounded emitted-label evidence. Requires at least one of
-`label_number`, `lot`, `sap_lot`, `material_id`, or `work_order`. Summarizes
+`label_number`, `lot`, `sap_lot`, `material_id`, or `work_order`. Both
+`window_start` and `window_end` are mandatory strict ISO dates forming a
+half-open manufacture-date window (at most 180 days) applied to
+`[Fe.fabricación]`; an omitted, partial, or over-cap window returns
+`error: "invalid_window"`. Summarizes
 `total_labels`, `total_net_weight_kg` (preserving `None` when no finite weights
 exist), `summary_by_status`, `summary_by_shipping_status`,
 `certifications_present` (`global_gap`, `asc`, `bap` counts),
@@ -227,12 +253,20 @@ Reports bounded dataset marker freshness for known datasets (`vmb51`,
 `pt_stock`, `rim_stock`, `oh08`, `pt_consolidado`, `plan_compliance`,
 `shoplogix_paros`). Accepts one dataset name or a list of names, deduplicated
 in order, and an optional strict ISO `reference_date` (`YYYY-MM-DD`, default
-today). Date markers classify as `fresh` (<= 2 days), `stale_warning` (3â€“7
+today). Markers accept plain dates and full ISO datetime stamps: a marker
+matching an ISO datetime pattern is classified by its first ten characters
+(date part); plain-date and datetime markers classify as
+`fresh` (<= 2 days), `stale_warning` (3â€“7
 days), or `stale_critical` (> 7 days); `YYYYMM` calendar-month markers classify
 as `fresh` (<= 1 month), `stale_warning` (2 months), or `stale_critical`
 (>= 3 months). Future markers return `future_marker` with clamped age, and
 missing markers or absent rows return `empty_or_unavailable` with
-`age_days: null`. Returns `datasets`, `summary_by_state`, status (`ok` when any
+`age_days: null`. Each dataset is queried with per-dataset fault isolation: a
+timeout or store failure on one dataset never aborts the others; the failing
+dataset returns `state: "unavailable"` with `failure_code`
+(`source_timeout` for timeouts, `source_error` otherwise) and `age_days: null`
+while healthy datasets still report evidence. Returns `datasets`,
+`summary_by_state`, status (`ok` when any
 dataset has present evidence, otherwise `no_matching_evidence`), and `warning`.
 
 Outside demo mode, `shoplogix_paros` requires `SYNAPSE_OPERATIONAL_LOGS=1`
@@ -256,16 +290,19 @@ and never sums across mixed units, while `missing_uom_rows` counts anomalous
 blank-UOM rows. Reports `summary_by_anomaly_code`, `truncated`, findings
 (`missing_base_uom`, `results_truncated`), and `warning`.
 
-### `synapse_label_anomalies(plant=None, material_id=None, lot=None, work_order=None, max_rows=50)`
+### `synapse_label_anomalies(plant=None, material_id=None, lot=None, work_order=None, window_start, window_end, max_rows=50)`
 
 Classifies bounded emitted-label rows into deterministic anomaly codes:
 `label_restricted`, `label_missing_or_invalid_weight` (missing, non-finite, or
 non-positive `net_weight_kg`), `label_status_anomaly` (non-blank status outside
 the affirmative set), and `label_shipping_pending` (pending, error, rejected,
 blocked, hold, or failure shipping status). Serverless cost-guard: requires at
-least one of `plant`, `material_id`, `lot`, or `work_order`. Only anomalous
-rows are included; returns `summary_by_anomaly_code`, `summary_by_material`,
-`truncated`, and `warning`.
+least one of `plant`, `material_id`, `lot`, or `work_order`. Both
+`window_start` and `window_end` are mandatory strict ISO dates forming a
+half-open manufacture-date window (at most 180 days) applied to
+`[Fe.fabricación]`; an omitted, partial, or over-cap window returns
+`error: "invalid_window"`. Only anomalous rows are included; returns
+`summary_by_anomaly_code`, `summary_by_material`, `truncated`, and `warning`.
 
 ### `synapse_downtime_pm(window_start, window_end, source="all", plant=None, area=None, machine=None, equipment=None, max_rows=50)`
 
@@ -377,7 +414,21 @@ Serverless hygiene findings: `forbidden_like_escape`, `forbidden_pii_column`
 closed: an unterminated block comment, quoted literal, or quoted identifier
 adds `unterminated_sql_token` and forces `read_only_safe` and
 `serverless_safe` to `false`. Bracketed or quoted keywords such as `[Delete]`
-remain identifiers and are not treated as write keywords. `output_columns`
+remain identifiers and are not treated as write keywords.
+
+`forbidden_write_or_exec_statement` blocks, among others, `INSERT`, `UPDATE`,
+`DELETE`, `MERGE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `EXEC`/`EXECUTE`,
+`GRANT`, `REVOKE`, `OPENROWSET`, `OPENQUERY`, `OPENDATASOURCE`, `DENY`,
+`DBCC`, `BACKUP`, `RESTORE`, and `WAITFOR`. Malformed or disallowed table
+references produce `non_allowed_schema_reference`: an empty schema part such
+as `db..table`, more than three dotted parts, and any two-part name whose
+schema is not `BW`, `IND`, or `IND_GOLD` (including comma-separated `FROM`
+lists, which are checked per reference inside the `FROM` clause).
+`serverless_safe` is strict: it is `true` only when `read_only_safe` holds and
+none of `non_allowed_schema_reference`, `forbidden_like_escape`,
+`forbidden_pii_column`, `missing_where_clause`,
+`missing_row_cap_or_group_by`, or `select_star_warning` is present.
+`output_columns`
 lists ordered unique safe output column names resolved from the top-level
 `SELECT` projection (outer query after `WITH` CTEs, or first branch of a
 `UNION`), covering plain/qualified columns and explicit, implicit, or
@@ -475,7 +526,13 @@ python -B -m synapse_reader.kg_build --out-dir C:\data\synapse-graph
 Each build writes one immutable `synapse-graph-v1-<hash>.sqlite` generation
 and atomically replaces `current.json`, a small pointer manifest containing
 `schema_version`, `db_file`, `graph_hash`, `built_at`, `source_mode`,
-`node_count`, and `edge_count`. New snapshots use schema version `1.1` and
+`node_count`, and `edge_count`. Before publishing, each temporary snapshot
+must pass `PRAGMA quick_check`; a failing check aborts the build instead of
+publishing a corrupt store, and the final `current.json` swap retries
+`os.replace` on transient Windows file-lock errors. Graph search fails closed
+on FTS5 errors: a failing full-text query surfaces a redacted
+`source_error` store envelope rather than silently degrading results. New
+snapshots use schema version `1.1` and
 include `kg_object_fields` plus `kg_object_fields_fts`; existing `1.0`
 snapshots (no field tables) remain readable with `field_count: 0` and empty
 `matched_fields`. Indexed fields are sanitized display names from catalog
@@ -520,12 +577,17 @@ UNC/symlink/junction paths, and never return raw OS paths.
   rejection, strict booleans, strict integers, and rejection of boolean values
   for integer parameters.
 - Serverless cost-guards: mandatory bounded predicates for order status
-  (`order_number`, `material_id`, or a window of at most 90 days), MB51
+  (`order_number`, `material_id`, or a window of at most 90 days), lot trace
+  and PT lot summaries (mandatory window of at most 180 days), MB51
   (explicit 90-day summary / 31-day detail window plus a narrowing filter),
-  PT stock, RIM stock, emitted labels, PT stock anomalies (`plant` or
-  `material_id`), emitted-label anomalies (`plant`, `material_id`, `lot`, or
-  `work_order`), and downtime/PM diagnostics (explicit window of at most 31
-  days); at most 36 material IDs; half-open windows capped at 90/366/31 days
+  PT stock, RIM stock, emitted labels (mandatory half-open manufacture-date
+  window of at most 180 days on `[Fe.fabricación]`), PT stock anomalies
+  (`plant` or `material_id`), emitted-label anomalies (`plant`,
+  `material_id`, `lot`, or `work_order` plus the same mandatory 180-day
+  manufacture-date window), and downtime/PM diagnostics (explicit window of
+  at most 31
+  days); at most 36 material IDs; half-open windows capped at 90/180/366/31
+  days
   depending on the tool; `max_rows` bounded to 1â€“100 with `TOP (max_rows + 1)`
   truncation; and SQL-side grouping for OH08 and plan compliance in the live
   adapter.
@@ -617,6 +679,26 @@ $env:SYNAPSE_OPERATIONAL_LOGS = "1"
 # $env:SYNAPSE_PLAYBOOK_WRITE = "1"
 python -B -m synapse_reader
 ```
+
+### Standalone CLI (`synapse`)
+
+The repository ships `pyproject.toml` exposing the `synapse` console script (also runnable via `python -B -m synapse_reader.cli`) with stdlib `argparse` only (no extra dependencies). Install from a checkout with test extras: `pip install -e ".[test]"`. On corporate Windows where AppLocker/WDAC policies block unsigned `Scripts\synapse.exe` shims, `python -B -m synapse_reader.cli` works from any directory after the editable install. `--help`, `--describe`, `doctor`, and `analyze` never import `mcp` or open live SQL connections:
+
+```powershell
+# Local boolean diagnostics (gates and store readiness; no SQL or secrets)
+python -B -m synapse_reader.cli --demo doctor
+
+# Local static SQL contract analysis from stdin or file
+"SELECT TOP (5) id_material FROM IND.vMB51 WHERE id_material = '1'" | python -B -m synapse_reader.cli analyze --sql-file -
+
+# Tool catalog and MCP annotations
+python -B -m synapse_reader.cli --describe
+
+# Invoke any MCP tool in --demo mode with json/jsonl/table/csv output
+python -B -m synapse_reader.cli --demo --format table call tables --arg schema=IND
+```
+
+Exit codes: `0` success, `1` domain negative / source failure, `2` usage or validation error, `3` policy gate blocked (`demo_read_only`, `catalog_unavailable`, etc.), `4` redacted unexpected internal error.
 
 ## Tests
 

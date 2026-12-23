@@ -23,11 +23,14 @@ manifest.
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
+from functools import wraps
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import WithJsonSchema
 
 from . import __version__
@@ -113,7 +116,6 @@ from .master_trace import (
     DEFAULT_MATERIAL_WINDOW_DAYS,
     PRODUCT_360_MAX_DAYS,
     MAX_MATERIAL_WINDOW_DAYS,
-    MAX_ROWS_LIMIT,
     format_lot_trace_response,
     format_material_master_response,
     format_order_status_response,
@@ -121,12 +123,12 @@ from .master_trace import (
     normalize_sap_material_id,
     validate_date_window,
     validate_iso_date,
-    validate_lot_code,
+    validate_lot_trace_request,
     validate_material_ids,
-    validate_max_rows,
     validate_order_status_request,
     validate_strict_bool,
 )
+from .tool_meta import TOOL_HINTS
 
 INSTRUCTIONS = (
     "Read-only Azure Synapse serverless catalog metadata and bounded SAP "
@@ -139,7 +141,7 @@ INSTRUCTIONS = (
     "master vs OH08 drift checks, synapse_order_status for order status and "
     "plan compliance (requires order_number, material_id, or an explicit "
     "window of at most 90 days), synapse_lot_trace for bounded PT/accounting/"
-    "harvest F5 lot evidence, and synapse_product_360 for one material "
+    "harvest F5 lot evidence over a required date window of at most 180 days, and synapse_product_360 for one material "
     "cross-source dossier. Use synapse_mb51_movements for bounded MB51 "
     "movement summaries or details (explicit window of at most 90 days for "
     "summary or 31 days for detail plus at least one narrowing filter), "
@@ -147,11 +149,13 @@ INSTRUCTIONS = (
     "lot, plant, or storage_location), synapse_rim_stock for RIM stock with "
     "fail-closed mixed-UOM aggregation (requires material_ids or plant), and "
     "synapse_labels_lookup for emitted-label evidence (requires label_number, "
-    "lot, sap_lot, material_id, or work_order). Use synapse_freshness_check "
+    "lot, sap_lot, material_id, or work_order plus an explicit half-open "
+    "manufacture-date window of at most 180 days). Use synapse_freshness_check "
     "for dataset marker freshness states, synapse_stock_anomalies for bounded "
     "PT stock anomaly codes (requires plant or material_id), "
     "synapse_label_anomalies for bounded emitted-label anomaly codes (requires "
-    "plant, material_id, lot, or work_order), and synapse_downtime_pm for "
+    "plant, material_id, lot, or work_order plus an explicit half-open "
+    "manufacture-date window of at most 180 days), and synapse_downtime_pm for "
     "bounded Shoplogix and SAP PM downtime diagnostics (requires an explicit "
     "date window of at most 31 days; user-identity and address fields are "
     "never selected or returned). Use synapse_contract_analyze for local "
@@ -174,7 +178,10 @@ INSTRUCTIONS = (
     "SYNAPSE_MEMORY_WRITE=1; playbook reads require an absolute "
     "SYNAPSE_PLAYBOOK_DB path and writes additionally require the literal "
     "SYNAPSE_PLAYBOOK_WRITE=1. An unavailable source returns source_unavailable "
-    "with demo=false and never falls back to the synthetic demo catalog."
+    "with demo=false and never falls back to the synthetic demo catalog. For "
+    "CLI vs MCP routing, doctor, offline SQL contract gating, and export "
+    "recipes (python -B -m synapse_reader.cli), consult the "
+    "synapse-cli-vs-mcp and synapse-production-analytics skills."
 )
 
 SOURCE_UNAVAILABLE_DETAIL = (
@@ -231,6 +238,37 @@ _ToolIds = Annotated[
         }
     ),
 ]
+
+_ERROR_STATUSES = {
+    "source_error",
+    "source_timeout",
+    "source_unavailable",
+    "unavailable",
+    "error",
+}
+
+# ponytail: annotations + payload-preserving isError only; add outputSchema/structuredContent only when a typed client requires it
+
+
+def _annotated_result(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        payload = fn(*args, **kwargs)
+        if isinstance(payload, dict) and (
+            payload.get("error") or payload.get("status") in _ERROR_STATUSES
+        ):
+            return CallToolResult(
+                content=[
+                    TextContent(
+                        type="text",
+                        text=json.dumps(payload, ensure_ascii=False),
+                    )
+                ],
+                is_error=True,
+            )
+        return payload
+
+    return wrapper
 
 
 def _error_payloads(source: CatalogSource) -> tuple[Callable[[], dict], Callable[[], dict], Callable[[], dict]]:
@@ -390,8 +428,10 @@ def build_server(
         description=(
             "Report read-only Synapse catalog source status, mode, schema "
             "object counts, and live/reveal opt-in switch states."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_catalog_status"]),
     )
+    @_annotated_result
     def synapse_catalog_status() -> dict:
         if not gate_open():
             return format_catalog_status(
@@ -423,8 +463,10 @@ def build_server(
         description=(
             "List tables and views across allowed schemas (BW, IND, IND_GOLD) "
             "with optional schema, name substring, table type and pagination."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_tables"]),
     )
+    @_annotated_result
     def synapse_tables(
         schema: _OptionalString = None,
         query: _OptionalString = None,
@@ -475,8 +517,10 @@ def build_server(
         description=(
             "List paginated column metadata for one table or view in an "
             "allowed schema (default schema IND)."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_columns"]),
     )
+    @_annotated_result
     def synapse_columns(
         table: _ToolString,
         schema: _ToolString = "IND",
@@ -530,8 +574,10 @@ def build_server(
             "Inspect one table or view definition: SQL presence, length, "
             "SHA-256, referenced objects, and SQL text only when include_sql "
             "is true AND SYNAPSE_REVEAL_SQL is enabled."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_view_definition"]),
     )
+    @_annotated_result
     def synapse_view_definition(
         name: _ToolString,
         schema: _ToolString = "IND",
@@ -580,8 +626,10 @@ def build_server(
         description=(
             "Compare bounded SAP material master records against OH08 movement "
             "summaries for up to 36 material IDs and report drift findings."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_material_master"]),
     )
+    @_annotated_result
     def synapse_material_master(
         material_ids: _ToolIds,
         window_start: _OptionalString = None,
@@ -627,8 +675,10 @@ def build_server(
             "Summarize bounded CO order statuses and plan compliance. Requires "
             "order_number, material_id, or an explicit date window of at most "
             "90 days; unbounded requests are rejected."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_order_status"]),
     )
+    @_annotated_result
     def synapse_order_status(
         order_number: _OptionalString = None,
         material_id: _OptionalString = None,
@@ -687,45 +737,63 @@ def build_server(
     @server.tool(
         description=(
             "Trace one bounded lot across PT summary, lot accounting, and "
-            "harvest F5 certifications, reporting evidence gaps."
-        )
+            "harvest F5 certifications over a required date window of at most "
+            "180 days, reporting evidence gaps."
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_lot_trace"]),
     )
+    @_annotated_result
     def synapse_lot_trace(
         lot: _ToolString,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
         include_harvest_f5: _ToolBool = True,
         max_rows: _ToolInt = 50,
     ) -> dict:
         try:
-            lot_code = validate_lot_code(lot)
-            harvest_flag = validate_strict_bool(
-                include_harvest_f5, "include_harvest_f5"
+            filters = validate_lot_trace_request(
+                lot,
+                window_start,
+                window_end,
+                include_harvest_f5,
+                max_rows,
             )
-            limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
         except SynapseQueryError as exc:
             return {"error": exc.code, "detail": str(exc)}
         if not gate_open():
             return unavailable_payload()
         try:
             pt_records, pt_truncated = source.fetch_pt_lot_summary(
-                lot=lot_code, max_rows=limit
+                lot=filters["lot"],
+                window_start=filters["window_start"],
+                window_end=filters["window_end"],
+                max_rows=filters["max_rows"],
             )
             accounting_records, acc_truncated = source.fetch_lot_accounting(
-                lot=lot_code, max_rows=limit
+                lot=filters["lot"],
+                window_start=filters["window_start"],
+                window_end=filters["window_end"],
+                max_rows=filters["max_rows"],
             )
             harvest_records = ()
             f5_truncated = False
-            if harvest_flag:
+            if filters["include_harvest_f5"]:
                 harvest_records, f5_truncated = source.fetch_harvest_f5(
-                    lot=lot_code, max_rows=limit
+                    lot=filters["lot"],
+                    window_start=filters["window_start"],
+                    window_end=filters["window_end"],
+                    max_rows=filters["max_rows"],
                 )
         except Exception as exc:
             return failure_payload(exc)
         return format_lot_trace_response(
-            lot=lot_code,
+            lot=filters["lot"],
+            window_start=filters["window_start"],
+            window_end=filters["window_end"],
             pt_records=pt_records,
             accounting_records=accounting_records,
             harvest_records=harvest_records,
-            include_harvest_f5=harvest_flag,
+            include_harvest_f5=filters["include_harvest_f5"],
             pt_truncated=pt_truncated,
             accounting_truncated=acc_truncated,
             harvest_truncated=f5_truncated,
@@ -736,8 +804,10 @@ def build_server(
         description=(
             "Combine bounded material master, OH08, PT production, and plan "
             "compliance evidence for one material (90-day default and maximum, exclusive end)."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_product_360"]),
     )
+    @_annotated_result
     def synapse_product_360(
         material_id: _ToolString,
         window_start: _OptionalString = None,
@@ -795,8 +865,10 @@ def build_server(
             "Summarize or detail bounded MB51 movements with an explicit "
             "window (at most 90 days for summary, 31 days for detail) and at "
             "least one narrowing filter; never returns id_usuario."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_mb51_movements"]),
     )
+    @_annotated_result
     def synapse_mb51_movements(
         window_start: _OptionalString,
         window_end: _OptionalString,
@@ -880,8 +952,10 @@ def build_server(
             "Read bounded PT stock snapshot rows; requires at least one of "
             "material_id, lot, plant, or storage_location and reports "
             "fail-closed mixed-UOM totals."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_pt_stock"]),
     )
+    @_annotated_result
     def synapse_pt_stock(
         material_id: _OptionalString = None,
         lot: _OptionalString = None,
@@ -918,8 +992,10 @@ def build_server(
         description=(
             "Read bounded RIM stock rows; requires material_ids or plant, "
             "validates YYYYMM calmonth, and fails closed on mixed UOM."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_rim_stock"]),
     )
+    @_annotated_result
     def synapse_rim_stock(
         material_ids: _OptionalIds = None,
         plant: _OptionalString = None,
@@ -949,9 +1025,12 @@ def build_server(
     @server.tool(
         description=(
             "Look up bounded emitted-label evidence; requires at least one of "
-            "label_number, lot, sap_lot, material_id, or work_order."
-        )
+            "label_number, lot, sap_lot, material_id, or work_order, and an "
+            "explicit half-open manufacture-date window of at most 180 days."
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_labels_lookup"]),
     )
+    @_annotated_result
     def synapse_labels_lookup(
         label_number: _OptionalString = None,
         lot: _OptionalString = None,
@@ -960,6 +1039,8 @@ def build_server(
         work_order: _OptionalString = None,
         plant: _OptionalString = None,
         max_rows: _ToolInt = 50,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
     ) -> dict:
         try:
             filters = validate_labels_request(
@@ -970,6 +1051,8 @@ def build_server(
                 work_order,
                 plant,
                 max_rows,
+                window_start,
+                window_end,
             )
         except SynapseQueryError as exc:
             return {"error": exc.code, "detail": str(exc)}
@@ -984,6 +1067,8 @@ def build_server(
             records=records,
             truncated=truncated,
             demo=bool(source.is_demo),
+            window_start=filters["window_start"],
+            window_end=filters["window_end"],
         )
 
     @server.tool(
@@ -991,8 +1076,10 @@ def build_server(
             "Report bounded dataset marker freshness states (fresh, "
             "stale_warning, stale_critical, future_marker, "
             "empty_or_unavailable) for known datasets."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_freshness_check"]),
     )
+    @_annotated_result
     def synapse_freshness_check(
         datasets: _OptionalIds = None,
         reference_date: _OptionalString = None,
@@ -1031,8 +1118,10 @@ def build_server(
             "Classify bounded PT stock anomaly rows (negative, blocked, "
             "inspection, expired, expiring soon) with fail-closed per-UOM "
             "totals; requires plant or material_id."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_stock_anomalies"]),
     )
+    @_annotated_result
     def synapse_stock_anomalies(
         plant: _OptionalString = None,
         material_id: _OptionalString = None,
@@ -1069,19 +1158,25 @@ def build_server(
             "Classify bounded emitted-label anomaly rows (restrictions, "
             "missing or invalid weight, status, shipping) and summarize by "
             "anomaly code and material; requires plant, material_id, lot, or "
-            "work_order."
-        )
+            "work_order, and an explicit half-open manufacture-date window of "
+            "at most 180 days."
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_label_anomalies"]),
     )
+    @_annotated_result
     def synapse_label_anomalies(
         plant: _OptionalString = None,
         material_id: _OptionalString = None,
         lot: _OptionalString = None,
         work_order: _OptionalString = None,
         max_rows: _ToolInt = 50,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
     ) -> dict:
         try:
             filters = validate_label_anomalies_request(
-                plant, material_id, lot, work_order, max_rows
+                plant, material_id, lot, work_order, max_rows,
+                window_start, window_end,
             )
         except SynapseQueryError as exc:
             return {"error": exc.code, "detail": str(exc)}
@@ -1096,6 +1191,8 @@ def build_server(
             records=records,
             truncated=truncated,
             demo=bool(source.is_demo),
+            window_start=filters["window_start"],
+            window_end=filters["window_end"],
         )
 
     @server.tool(
@@ -1104,8 +1201,10 @@ def build_server(
             "notifications for an explicit half-open window of at most 31 "
             "days. Outside --demo, requires both live SQL and operational log "
             "opt-in; user-identity and address fields are never returned."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_downtime_pm"]),
     )
+    @_annotated_result
     def synapse_downtime_pm(
         window_start: _OptionalString,
         window_end: _OptionalString,
@@ -1190,8 +1289,10 @@ def build_server(
             "Statically analyze caller-supplied SQL text locally: read-only "
             "check, Serverless hygiene findings, referenced objects, and "
             "optional SHA-256 drift. Never executes SQL or touches the source."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_contract_analyze"]),
     )
+    @_annotated_result
     def synapse_contract_analyze(
         sql_text: _ToolString,
         expected_sha256: _OptionalString = None,
@@ -1247,8 +1348,10 @@ def build_server(
             "latest human-confirmed revisions as solutions; optional "
             "structured case history requires case_id. Prior memory is "
             "historical precedent only and never proves current root cause."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_memory_search"]),
     )
+    @_annotated_result
     def synapse_memory_search(
         case_id: _OptionalString = None,
         component: _OptionalString = None,
@@ -1298,8 +1401,10 @@ def build_server(
             "structured cause_code/resolution_code and decided_by='human'; "
             "raw logs, free text, SQL, URLs, and tokens are rejected. Writes "
             "are refused in --demo and require SYNAPSE_MEMORY_WRITE=1."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_memory_record"]),
     )
+    @_annotated_result
     def synapse_memory_record(
         case_id: _ToolString,
         status: _ToolString,
@@ -1397,8 +1502,10 @@ def build_server(
             "Synapse state, and never authorize SQL execution. Outside --demo "
             "it requires SYNAPSE_PLAYBOOK_DB; missing or unreadable stores "
             "never fall back to demo data."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_playbook_search"]),
     )
+    @_annotated_result
     def synapse_playbook_search(
         term: _OptionalString = None,
         context: _OptionalString = None,
@@ -1449,8 +1556,10 @@ def build_server(
             "refused in --demo and require SYNAPSE_PLAYBOOK_DB plus the "
             "literal SYNAPSE_PLAYBOOK_WRITE=1; routes are local hints only "
             "and never prove live Synapse state or authorize SQL execution."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_playbook_record"]),
     )
+    @_annotated_result
     def synapse_playbook_record(
         route_key: _ToolString,
         term_code: _ToolString,
@@ -1537,8 +1646,10 @@ def build_server(
             "version, graph hash, field count, and node/edge kind counts "
             "without exposing filesystem paths. Read-only; never creates store "
             "files."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_graph_status"]),
     )
+    @_annotated_result
     def synapse_graph_status() -> dict:
         demo = bool(source.is_demo)
         if demo:
@@ -1568,8 +1679,10 @@ def build_server(
             "node_id/name boost and safe FTS5/substring plus indexed field "
             "matching (CamelCase and diacritic-insensitive matched_fields), "
             "with optional kind and schema filters and bounded pagination."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_graph_search"]),
     )
+    @_annotated_result
     def synapse_graph_search(
         query: _ToolString,
         kind: _OptionalString = None,
@@ -1616,8 +1729,10 @@ def build_server(
             "List bounded one-hop neighbors of a Knowledge Graph node with "
             "incoming, outgoing, or both directions, optional edge-kind "
             "filter, deterministic ordering, and exact truncation reporting."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_graph_neighbors"]),
     )
+    @_annotated_result
     def synapse_graph_neighbors(
         node_id: _ToolString,
         direction: _ToolString = "both",
@@ -1665,8 +1780,10 @@ def build_server(
             "traversal (reverse blast radius, forward lineage, both, or "
             "shortest_path with target_node_id), enforcing strict max_nodes "
             "limits and returning confirmed incident hints."
-        )
+        ),
+        annotations=ToolAnnotations(**TOOL_HINTS["synapse_graph_impact"]),
     )
+    @_annotated_result
     def synapse_graph_impact(
         node_id: _ToolString,
         mode: _ToolString = "reverse",
@@ -1733,6 +1850,9 @@ def _live_source_from_env() -> CatalogSource:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from .cli import reconfigure_stdio
+
+    reconfigure_stdio()
     parser = argparse.ArgumentParser(prog="synapse-reader", description=__doc__)
     parser.add_argument(
         "--demo",

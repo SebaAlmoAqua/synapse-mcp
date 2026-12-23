@@ -18,6 +18,7 @@ from synapse_reader.contracts import (
 )
 from synapse_reader.demo import DemoCatalog
 from synapse_reader.master_trace import (
+    MAX_LOT_WINDOW_DAYS,
     format_lot_trace_response,
     format_material_master_response,
     format_order_status_response,
@@ -27,11 +28,13 @@ from synapse_reader.master_trace import (
     validate_date_window,
     validate_iso_date,
     validate_lot_code,
+    validate_lot_trace_request,
     validate_material_ids,
     validate_max_rows,
     validate_order_number,
     validate_order_status_request,
     validate_plant_code,
+    validate_pt_lot_summary_request,
     validate_strict_bool,
 )
 
@@ -216,6 +219,49 @@ def test_validate_strict_bool_rules():
         )
 
 
+def test_lot_trace_request_requires_bounded_window_and_canonicalizes():
+    assert MAX_LOT_WINDOW_DAYS == 180
+    request = validate_lot_trace_request(
+        "LOT-2026-001", "2026-01-01", "2026-06-30", True, 25
+    )
+    assert request == {
+        "lot": "LOT-2026-001",
+        "window_start": "2026-01-01",
+        "window_end": "2026-06-30",
+        "include_harvest_f5": True,
+        "max_rows": 25,
+    }
+    for lot, start, end in [
+        ("LOT-2026-001", None, None),
+        ("LOT-2026-001", "2026-01-01", None),
+        ("LOT-2026-001", None, "2026-02-01"),
+        ("LOT-2026-001", "2026-02-01", "2026-01-01"),
+        ("LOT-2026-001", "2026-01-01", "2026-01-01"),
+        ("LOT-2026-001", "2026-01-01", "2026-07-01"),
+    ]:
+        assert _error_code(
+            validate_lot_trace_request, lot, start, end
+        ) == "invalid_window"
+    assert _error_code(
+        validate_lot_trace_request, "--", "2026-01-01", "2026-02-01"
+    ) == "invalid_lot"
+    assert _error_code(
+        validate_lot_trace_request, "LOT-1", "2026-01-01", "2026-02-01", "true"
+    ) == "invalid_include_harvest_f5"
+    assert _error_code(
+        validate_lot_trace_request, "LOT-1", "2026-01-01", "2026-02-01", True, 0
+    ) == "invalid_limit"
+    assert _error_code(
+        validate_lot_trace_request, "LOT-1", "2026-01-01", "2026-02-01", True, 101
+    ) == "invalid_limit"
+
+
+def test_pt_lot_summary_request_requires_window_even_for_lot_only():
+    assert _error_code(
+        validate_pt_lot_summary_request, lot="LOT-2026-001"
+    ) == "invalid_window"
+
+
 def test_order_status_request_requires_bounded_predicate_and_canonicalizes():
     by_order = validate_order_status_request(
         "40001234", None, None, None, None, True, 50
@@ -268,6 +314,48 @@ def test_order_status_request_requires_bounded_predicate_and_canonicalizes():
         validate_order_status_request,
         "40001234", None, None, None, None, True, True,
     ) == "invalid_limit"
+
+
+def test_demo_catalog_enforces_live_request_validation_parity():
+    demo = DemoCatalog()
+    assert _error_code(
+        demo.fetch_oh08_summary,
+        material_ids=("10012345",),
+        window_start=None,
+        window_end=None,
+    ) == "invalid_window"
+    assert _error_code(demo.fetch_order_status) == "unbounded_query"
+    assert _error_code(demo.fetch_order_status, plant="A060") == "unbounded_query"
+    assert _error_code(demo.fetch_plan_compliance) == "unbounded_query"
+    assert _error_code(
+        demo.fetch_pt_lot_summary, material_id="10012345"
+    ) == "missing_filter"
+    assert _error_code(
+        demo.fetch_pt_lot_summary,
+        material_id="10012345",
+        window_start="2026-01-01",
+        window_end="2026-07-01",
+    ) == "invalid_window"
+    rows, truncated = demo.fetch_pt_lot_summary(
+        material_id="10012345",
+        window_start="2026-01-01",
+        window_end="2026-06-30",
+    )
+    assert [row.lot for row in rows] == ["LOT-2026-001"] and truncated is False
+    assert _error_code(
+        demo.fetch_pt_lot_summary, lot="LOT-2026-001"
+    ) == "invalid_window"
+    for method in (demo.fetch_lot_accounting, demo.fetch_harvest_f5):
+        assert _error_code(method, lot="LOT-2026-001") == "invalid_window"
+        assert _error_code(
+            method, lot="LOT-2026-001", window_start="2026-01-01"
+        ) == "invalid_window"
+        assert _error_code(
+            method,
+            lot="LOT-2026-001",
+            window_start="2026-01-01",
+            window_end="2026-07-01",
+        ) == "invalid_window"
 
 
 def _master(**overrides) -> MaterialMasterRecord:
@@ -494,6 +582,8 @@ def test_lot_trace_response_aggregates_evidence_and_flags_gaps():
     )
     payload = format_lot_trace_response(
         lot="LOT-2026-001",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
         pt_records=(pt,),
         accounting_records=(accounting,),
         harvest_records=(harvest_one, harvest_two),
@@ -504,6 +594,8 @@ def test_lot_trace_response_aggregates_evidence_and_flags_gaps():
     assert payload["status"] == "ok"
     assert payload["demo"] is True
     assert payload["lot"] == "LOT-2026-001"
+    assert payload["window_start"] == "2026-01-01"
+    assert payload["window_end"] == "2026-02-01"
     assert payload["pt_total_kilos"] == 1200.0
     assert payload["pt_total_cases"] == 120.0
     assert payload["accounting_total_kilos"] == 1200.0
@@ -709,7 +801,12 @@ def test_demo_catalog_order_plan_and_trace_fixtures_are_filtered_and_truncated()
     by_material, _ = demo.fetch_order_status(material_id="10012345")
     assert [record.order_number for record in by_material] == ["40001234"]
 
-    by_plant, truncated = demo.fetch_order_status(plant="a060", max_rows=1)
+    by_plant, truncated = demo.fetch_order_status(
+        plant="a060",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+        max_rows=1,
+    )
     assert len(by_plant) == 1
     assert truncated is True
 
@@ -717,23 +814,49 @@ def test_demo_catalog_order_plan_and_trace_fixtures_are_filtered_and_truncated()
     assert plans and plan_truncated is False
     assert all(plan.material_id == "10012345" for plan in plans)
 
-    pt_rows, pt_truncated = demo.fetch_pt_lot_summary(lot="LOT-2026-001")
+    pt_rows, pt_truncated = demo.fetch_pt_lot_summary(
+        lot="LOT-2026-001",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+    )
     assert [row.lot for row in pt_rows] == ["LOT-2026-001"]
     assert pt_truncated is False
 
-    accounting, acc_truncated = demo.fetch_lot_accounting(lot="LOT-2026-001")
+    accounting, acc_truncated = demo.fetch_lot_accounting(
+        lot="LOT-2026-001",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+    )
     assert accounting and acc_truncated is False
-    harvest, f5_truncated = demo.fetch_harvest_f5(lot="LOT-2026-001")
+    harvest, f5_truncated = demo.fetch_harvest_f5(
+        lot="LOT-2026-001",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+    )
     assert harvest and f5_truncated is False
     assert harvest[0].cert_ggn and harvest[0].cert_asc and harvest[0].cert_bap
 
-    unknown_pt, _ = demo.fetch_pt_lot_summary(lot="LOT-UNKNOWN")
-    unknown_accounting, _ = demo.fetch_lot_accounting(lot="LOT-UNKNOWN")
-    unknown_harvest, _ = demo.fetch_harvest_f5(lot="LOT-UNKNOWN")
+    unknown_pt, _ = demo.fetch_pt_lot_summary(
+        lot="LOT-UNKNOWN",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+    )
+    unknown_accounting, _ = demo.fetch_lot_accounting(
+        lot="LOT-UNKNOWN",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+    )
+    unknown_harvest, _ = demo.fetch_harvest_f5(
+        lot="LOT-UNKNOWN",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+    )
     assert unknown_pt == () and unknown_accounting == () and unknown_harvest == ()
 
     trace = format_lot_trace_response(
         lot="LOT-2026-001",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
         pt_records=pt_rows,
         accounting_records=accounting,
         harvest_records=harvest,
@@ -743,6 +866,32 @@ def test_demo_catalog_order_plan_and_trace_fixtures_are_filtered_and_truncated()
     )
     assert trace["status"] == "ok"
     assert trace["findings"] == []
+    assert trace["window_start"] == "2026-01-01"
+    assert trace["window_end"] == "2026-02-01"
+
+
+@pytest.mark.parametrize(
+    ("method", "window_start", "window_end", "expected_rows"),
+    [
+        ("fetch_lot_accounting", "2026-01-10", "2026-01-11", 0),
+        ("fetch_lot_accounting", "2025-12-01", "2026-01-01", 0),
+        ("fetch_lot_accounting", "2026-01-01", "2026-01-12", 1),
+        ("fetch_lot_accounting", "2026-01-11", "2026-01-12", 1),
+        ("fetch_harvest_f5", "2026-01-04", "2026-01-05", 0),
+        ("fetch_harvest_f5", "2025-12-01", "2026-01-01", 0),
+        ("fetch_harvest_f5", "2026-01-01", "2026-01-06", 1),
+        ("fetch_harvest_f5", "2026-01-05", "2026-01-06", 1),
+    ],
+)
+def test_demo_lot_trace_sources_use_half_open_window(
+    method, window_start, window_end, expected_rows
+):
+    rows, truncated = getattr(DemoCatalog(), method)(
+        lot="LOT-2026-001",
+        window_start=window_start,
+        window_end=window_end,
+    )
+    assert len(rows) == expected_rows and truncated is False
 
 
 def test_demo_catalog_product_360_fixture_and_validation():
@@ -757,7 +906,11 @@ def test_demo_catalog_product_360_fixture_and_validation():
             window_start="2026-01-01",
             window_end="2026-02-01",
         ),
-        pt_records=demo.fetch_pt_lot_summary(material_id="10012345")[0],
+        pt_records=demo.fetch_pt_lot_summary(
+            material_id="10012345",
+            window_start="2026-01-01",
+            window_end="2026-02-01",
+        )[0],
         plan_records=demo.fetch_plan_compliance(material_id="10012345")[0],
         demo=True,
     )
@@ -767,9 +920,18 @@ def test_demo_catalog_product_360_fixture_and_validation():
     assert _error_code(demo.fetch_material_master, material_ids=()) == (
         "invalid_material_id"
     )
-    assert _error_code(demo.fetch_lot_accounting, lot="--") == "invalid_lot"
     assert _error_code(
-        demo.fetch_harvest_f5, lot="LOT-2026-001", max_rows=True
+        demo.fetch_lot_accounting,
+        lot="--",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+    ) == "invalid_lot"
+    assert _error_code(
+        demo.fetch_harvest_f5,
+        lot="LOT-2026-001",
+        window_start="2026-01-01",
+        window_end="2026-02-01",
+        max_rows=True,
     ) == "invalid_limit"
 
 

@@ -29,6 +29,7 @@ from .inventory_labels import (
     _nonblank_text,
     _sum_attr,
     _uom_key,
+    validate_label_window,
 )
 from .master_trace import (
     NO_MATCHING_EVIDENCE_WARNING,
@@ -61,6 +62,11 @@ DOWNTIME_PM_WARNING = (
 
 MAX_FRESHNESS_DAYS = 365
 _ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_ISO_DATETIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+    r"(?:Z|[+-][0-9]{2}:[0-9]{2})?)?"
+)
 _CALMONTH_RE = re.compile(r"[0-9]{6}")
 _EQUIPMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,40}")
 _FORBIDDEN_TEXT_TOKENS = ("--", ";", "'", '"', "/*", "*/")
@@ -260,6 +266,8 @@ def validate_label_anomalies_request(
     lot: object = None,
     work_order: object = None,
     max_rows: object = 50,
+    window_start: object = None,
+    window_end: object = None,
 ) -> dict[str, Any]:
     """Validate emitted-label anomaly filters and enforce the cost guard."""
     plant_code = validate_plant_code(plant)
@@ -276,12 +284,15 @@ def validate_label_anomalies_request(
             "unbounded_query",
             "Provide at least one label anomaly filter: plant, material_id, lot, or work_order",
         )
+    start, end = validate_label_window(window_start, window_end)
     return {
         "plant": plant_code,
         "material_id": material_code,
         "lot": lot_code,
         "work_order": work_code,
         "max_rows": rows,
+        "window_start": start,
+        "window_end": end,
     }
 
 
@@ -326,10 +337,10 @@ def validate_downtime_pm_request(
 
 
 def _parse_date_marker(value: object) -> date | None:
-    if not _is_ascii_text(value) or not _ISO_DATE_RE.fullmatch(value):
+    if not _is_ascii_text(value) or not _ISO_DATETIME_RE.fullmatch(value):
         return None
     try:
-        return date.fromisoformat(value)
+        return date.fromisoformat(value[:10])
     except ValueError:
         return None
 
@@ -349,9 +360,12 @@ def _freshness_entry(
 ) -> dict[str, Any]:
     marker = record.latest_marker
     kind = (record.marker_kind or "date").strip().lower()
-    state = "empty_or_unavailable"
+    failure_code = getattr(record, "failure_code", None)
+    state = "unavailable" if failure_code else "empty_or_unavailable"
     age_days: int | None = None
-    if record.row_present and isinstance(marker, str) and marker:
+    if failure_code:
+        pass
+    elif record.row_present and isinstance(marker, str) and marker:
         if kind == "calmonth":
             parsed = _parse_calmonth_marker(marker)
             if parsed is not None:
@@ -387,7 +401,7 @@ def _freshness_entry(
                         else "stale_critical"
                     )
                     age_days = delta_days
-    return {
+    entry = {
         "dataset": record.dataset,
         "source_object": record.source_object,
         "latest_marker": marker,
@@ -396,6 +410,9 @@ def _freshness_entry(
         "state": state,
         "age_days": age_days,
     }
+    if failure_code:
+        entry["failure_code"] = failure_code
+    return entry
 
 
 def format_freshness_response(
@@ -410,7 +427,7 @@ def format_freshness_response(
     has_present = False
     for entry in entries:
         counts[entry["state"]] = counts.get(entry["state"], 0) + 1
-        if entry["state"] != "empty_or_unavailable":
+        if entry["state"] not in ("empty_or_unavailable", "unavailable"):
             has_present = True
     summary_by_state = {
         state: {"count": counts[state]} for state in sorted(counts)
@@ -567,6 +584,8 @@ def format_label_anomalies_response(
     filters: dict,
     truncated: bool,
     demo: bool,
+    window_start: str | None = None,
+    window_end: str | None = None,
 ) -> dict[str, Any]:
     """Shape an emitted-label anomaly response."""
     anomaly_records: list[dict[str, Any]] = []
@@ -590,6 +609,8 @@ def format_label_anomalies_response(
     return {
         "status": status,
         "demo": bool(demo),
+        "window_start": window_start,
+        "window_end": window_end,
         "filters": dict(filters),
         "truncated": bool(truncated),
         "total_anomalies": len(anomaly_records),
