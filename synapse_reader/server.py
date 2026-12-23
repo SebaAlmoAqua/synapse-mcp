@@ -25,9 +25,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
-from functools import wraps
+from functools import partial, wraps
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
@@ -249,16 +250,54 @@ _ERROR_STATUSES = {
     "error",
 }
 
+SYNAPSE_AUDIT_LOG_ENV = "SYNAPSE_AUDIT_LOG"
+_AUDIT_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
 # ponytail: annotations + payload-preserving isError only; add outputSchema/structuredContent only when a typed client requires it
 
 
-def _annotated_result(fn):
+def audit_log_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """True only when the local operator explicitly opted in to stderr audit logs."""
+    env = os.environ if environ is None else environ
+    raw = env.get(SYNAPSE_AUDIT_LOG_ENV)
+    return isinstance(raw, str) and raw.strip().lower() in _AUDIT_TRUTHY
+
+
+def _emit_audit_log(
+    tool_name: str, *, is_error: bool, environ: Mapping[str, str] | None = None
+) -> None:
+    try:
+        if not audit_log_enabled(environ):
+            return
+        safe_tool = tool_name if tool_name in TOOL_HINTS else "unknown"
+        line = json.dumps(
+            {
+                "audit": "tool_result",
+                "is_error": is_error,
+                "ok": not is_error,
+                "tool": safe_tool,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        stream = sys.stderr
+        if stream is None:
+            return
+        stream.write(line + "\n")
+        stream.flush()
+    except Exception:
+        return
+
+
+def _annotated_result_impl(fn, *, environ: Mapping[str, str] | None):
     @wraps(fn)
     def wrapper(*args, **kwargs):
         payload = fn(*args, **kwargs)
-        if isinstance(payload, dict) and (
-            payload.get("error") or payload.get("status") in _ERROR_STATUSES
-        ):
+        is_error = isinstance(payload, dict) and (
+            bool(payload.get("error")) or payload.get("status") in _ERROR_STATUSES
+        )
+        _emit_audit_log(fn.__name__, is_error=is_error, environ=environ)
+        if is_error:
             return CallToolResult(
                 content=[
                     TextContent(
@@ -271,6 +310,10 @@ def _annotated_result(fn):
         return payload
 
     return wrapper
+
+
+def _annotated_result(fn, *, environ: Mapping[str, str] | None = None):
+    return _annotated_result_impl(fn, environ=environ)
 
 
 def _error_payloads(source: CatalogSource) -> tuple[Callable[[], dict], Callable[[], dict], Callable[[], dict]]:
@@ -438,6 +481,7 @@ def build_server(
         name="synapse-reader", version=__version__, instructions=INSTRUCTIONS
     )
     timeout_payload, unavailable_payload, failed_payload = _error_payloads(source)
+    _annotated_result = partial(_annotated_result_impl, environ=environ)
 
     def live_enabled() -> bool:
         return live_sql_allowed(environ)

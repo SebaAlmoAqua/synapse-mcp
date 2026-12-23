@@ -562,6 +562,7 @@ UNC/symlink/junction paths, and never return raw OS paths.
 | `SYNAPSE_SERVER` | Synapse Serverless SQL server name. | Built-in endpoint (not exposed) |
 | `SYNAPSE_DATABASE` | Synapse database name. | `ondemand` |
 | `SYNAPSE_ODBC_DRIVER` | ODBC driver name for the Entra ID token-bound connection. | auto-detected |
+| `SYNAPSE_AUDIT_LOG` | Opt-in gate for one compact redacted audit line per tool result on stderr (`1`, `true`, `yes`, `on`). Logs only the safe tool name and `ok`/`is_error` booleans; never arguments, SQL, paths, environment values, secrets, or exception text. Any stderr write failure is ignored so tool results never change. | unset (disabled) |
 
 ## Safety boundaries
 
