@@ -110,20 +110,92 @@ def test_write_creates_generation_manifest_and_no_sidecars(tmp_path):
     assert {"kg_nodes_kind_name", "kg_nodes_schema_kind", "kg_edges_target_kind", "kg_edges_source_kind"} <= indexes
 
 
-def test_write_replaces_manifest_with_new_generation(tmp_path):
-    out = tmp_path / "graph"
-    nodes, edges, meta, first_sqlite, manifest_path = write_sample(out)
+def next_generation():
+    nodes, edges, meta = sample_graph()
     new_nodes = nodes + (model.GraphNode("schema:IND", "schema", "IND", None, "Synapse schema IND"),)
-    new_edges = edges
-    new_meta = model.GraphSnapshotMeta(
-        "1.1", model.canonical_graph_hash(new_nodes, new_edges),
-        "2026-01-02T00:00:00+00:00", "live", len(new_nodes), len(new_edges),
-        {"schema": 2, "table": 1, "view": 0, "domain_key": 1, "incident_hint": 0},
-        {"belongs_to_schema": 1, "view_over_object": 0, "has_join_key": 1, "has_incident_hint": 0},
+    new_meta = replace(
+        meta,
+        graph_hash=model.canonical_graph_hash(new_nodes, edges),
+        built_at="2026-01-02T00:00:00+00:00",
+        source_mode="live",
+        node_count=len(new_nodes),
+        counts_by_node_kind={"schema": 2, "table": 1, "view": 0, "domain_key": 1, "incident_hint": 0},
     )
-    second_sqlite, second_manifest = store.write_graph_snapshot(out, new_nodes, new_edges, new_meta)
-    assert second_sqlite != first_sqlite and first_sqlite.exists()
+    return new_nodes, edges, new_meta
+
+
+def test_write_replaces_manifest_and_prunes_previous_generation(tmp_path):
+    out = tmp_path / "graph"
+    _, _, meta, first_sqlite, manifest_path = write_sample(out)
+    new_nodes, new_edges, new_meta = next_generation()
+    second_sqlite, second_manifest = store.write_graph_snapshot(
+        out, new_nodes, new_edges, new_meta
+    )
+    assert second_sqlite != first_sqlite and not first_sqlite.exists()
     assert second_manifest == manifest_path
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["graph_hash"] == new_meta.graph_hash
+    assert sorted(p.name for p in out.iterdir()) == sorted(
+        ["current.json", second_sqlite.name]
+    )
+
+
+def test_write_prunes_only_stale_matching_generation_files(tmp_path):
+    out = tmp_path / "graph"
+    _, _, _, first_sqlite, _ = write_sample(out)
+    unrelated = (
+        out / "notes.txt",
+        out / "other-graph-v1-0123456789abcdef.sqlite",
+        out / "synapse-graph-v1-nothex.sqlite",
+        out / "synapse-graph-v1-0123456789abcdef.sqlite.bak",
+        out / "synapse-graph-v2-0123456789abcdef.sqlite",
+    )
+    for path in unrelated:
+        path.write_text("keep", encoding="utf-8")
+    matching_dir = out / "synapse-graph-v1-aaaaaaaaaaaaaaaa.sqlite"
+    matching_dir.mkdir()
+    new_nodes, new_edges, new_meta = next_generation()
+    second_sqlite, _ = store.write_graph_snapshot(out, new_nodes, new_edges, new_meta)
+    assert not first_sqlite.exists()
+    assert second_sqlite.exists()
+    assert matching_dir.is_dir()
+    for path in unrelated:
+        assert path.exists(), path.name
+
+
+def test_write_prune_skips_matching_symlink_generation(tmp_path):
+    out = tmp_path / "graph"
+    _, _, _, _, _ = write_sample(out)
+    target = tmp_path / "target.sqlite"
+    target.write_text("keep", encoding="utf-8")
+    linked = out / "synapse-graph-v1-bbbbbbbbbbbbbbbb.sqlite"
+    try:
+        linked.symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"Cannot create symlinks: {error.errno}")
+    new_nodes, new_edges, new_meta = next_generation()
+    store.write_graph_snapshot(out, new_nodes, new_edges, new_meta)
+    assert linked.is_symlink()
+    assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_prune_cleanup_failure_does_not_fail_publish(tmp_path, monkeypatch):
+    out = tmp_path / "graph"
+    _, _, _, first_sqlite, manifest_path = write_sample(out)
+    new_nodes, new_edges, new_meta = next_generation()
+    real_unlink = Path.unlink
+
+    def locked(self, *args, **kwargs):
+        if self == first_sqlite:
+            raise PermissionError("sharing violation")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    second_sqlite, second_manifest = store.write_graph_snapshot(
+        out, new_nodes, new_edges, new_meta
+    )
+    assert second_sqlite.exists()
+    assert second_manifest == manifest_path
+    assert first_sqlite.exists()
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["graph_hash"] == new_meta.graph_hash
     assert sorted(p.name for p in out.iterdir()) == sorted(
         ["current.json", first_sqlite.name, second_sqlite.name]
@@ -306,6 +378,8 @@ def test_reader_rejects_unsafe_manifest_db_file(tmp_path, db_file):
     [
         lambda data: data.__setitem__("schema_version", "2.0"),
         lambda data: data.__setitem__("graph_hash", "0" * 64),
+        lambda data: data.pop("graph_hash"),
+        lambda data: data.__setitem__("graph_hash", None),
         lambda data: data.pop("db_file"),
         lambda data: data.__setitem__("db_file", "missing.sqlite"),
     ],

@@ -145,6 +145,29 @@ def _replace_atomically(src: Path, dst: Path, retries: int = 5) -> None:
             time.sleep(0.05 * (attempt + 1))
 
 
+def _prune_obsolete_generations(
+    out_dir: Path, base_name: str, keep_name: str
+) -> None:
+    """Best-effort removal of stale matching generation files; never follows links."""
+    pattern = re.compile(rf"^{re.escape(base_name)}-v1-[0-9a-f]{{16}}\.sqlite$")
+    isjunction = getattr(os.path, "isjunction", None)
+    try:
+        entries = list(out_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name == keep_name or pattern.fullmatch(entry.name) is None:
+            continue
+        try:
+            if entry.is_symlink() or (isjunction is not None and isjunction(entry)):
+                continue
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                continue
+            entry.unlink()
+        except OSError:
+            continue
+
+
 def _meta_rows(meta: GraphSnapshotMeta) -> tuple[tuple[str, str], ...]:
     return (
         ("schema_version", meta.schema_version),
@@ -292,6 +315,7 @@ def write_graph_snapshot(
             handle.flush()
             os.fsync(handle.fileno())
         _replace_atomically(temp_manifest, manifest_path)
+        _prune_obsolete_generations(out_dir, base_name, sqlite_path.name)
         return sqlite_path, manifest_path
     except GraphStoreError:
         _cleanup(temp_paths)
@@ -327,6 +351,8 @@ def _read_manifest(manifest_path: Path, message: str) -> dict[str, Any]:
     ):
         raise GraphStoreError("source_error", message)
     if not _valid_db_filename(data.get("db_file")):
+        raise GraphStoreError("source_error", message)
+    if not isinstance(data.get("graph_hash"), str):
         raise GraphStoreError("source_error", message)
     return data
 
@@ -404,7 +430,7 @@ def open_graph_readonly(
                 if manifest.get("schema_version") != version:
                     raise GraphStoreError("source_error", message)
                 expected_hash = manifest.get("graph_hash")
-                if expected_hash is not None and meta.get("graph_hash") != expected_hash:
+                if not isinstance(expected_hash, str) or meta.get("graph_hash") != expected_hash:
                     raise GraphStoreError("source_error", message)
             yield db, sqlite_path, meta
     except GraphStoreError:
