@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from functools import wraps
@@ -61,6 +62,7 @@ from .contracts import (
     SourceUnavailable,
     SynapseQueryError,
     live_sql_allowed,
+    operational_logs_allowed,
     reveal_sql_allowed,
 )
 from .demo import DemoCatalog
@@ -94,7 +96,7 @@ from .inventory_labels import (
     validate_pt_stock_request,
     validate_rim_stock_request,
 )
-from .kg_model import graph_db_path
+from .kg_model import graph_build_allowed, graph_db_path
 from .kg_query import (
     GRAPH_WARNING,
     graph_neighbors,
@@ -301,6 +303,54 @@ def _error_payloads(source: CatalogSource) -> tuple[Callable[[], dict], Callable
     return timeout, unavailable, failed
 
 
+def _status_parity(
+    environ: Mapping[str, str] | None, *, ok: bool
+) -> dict[str, Any]:
+    """Safe doctor-parity fields: booleans and version only, never values."""
+    from .cli import _store_state
+
+    env = os.environ if environ is None else environ
+
+    def configured(name: str) -> bool:
+        raw = env.get(name)
+        return isinstance(raw, str) and bool(raw.strip())
+
+    return {
+        "version": __version__,
+        "ok": bool(ok),
+        "gates": {
+            "SYNAPSE_LIVE_SQL": live_sql_allowed(environ),
+            "SYNAPSE_OPERATIONAL_LOGS": operational_logs_allowed(environ),
+            "SYNAPSE_REVEAL_SQL": reveal_sql_allowed(environ),
+            "SYNAPSE_MEMORY_WRITE": memory_write_allowed(environ),
+            "SYNAPSE_PLAYBOOK_WRITE": playbook_write_allowed(environ),
+            "SYNAPSE_GRAPH_BUILD": graph_build_allowed(environ),
+            "SYNAPSE_SERVER": configured("SYNAPSE_SERVER"),
+            "SYNAPSE_DATABASE": configured("SYNAPSE_DATABASE"),
+            "SYNAPSE_ODBC_DRIVER": configured("SYNAPSE_ODBC_DRIVER"),
+        },
+        "stores": {
+            "graph": _store_state(
+                "SYNAPSE_GRAPH_DB",
+                lambda: graph_db_path(environ),
+                environ=env,
+            ),
+            "memory": _store_state(
+                "SYNAPSE_MEMORY_DB",
+                lambda: memory_db_path(environ),
+                writable=True,
+                environ=env,
+            ),
+            "playbook": _store_state(
+                "SYNAPSE_PLAYBOOK_DB",
+                lambda: playbook_db_path(environ),
+                writable=True,
+                environ=env,
+            ),
+        },
+    }
+
+
 class _UnavailableCatalog:
     """Fallback source when the live adapter cannot be configured."""
 
@@ -434,30 +484,32 @@ def build_server(
     @_annotated_result
     def synapse_catalog_status() -> dict:
         if not gate_open():
-            return format_catalog_status(
+            payload = format_catalog_status(
                 source=source,
                 live_allowed=live_enabled(),
                 reveal_allowed=reveal_enabled(),
                 counts=None,
                 status="source_unavailable",
             )
+            return {**payload, **_status_parity(environ, ok=False)}
         try:
             counts = source.schema_counts()
         except TimeoutError:
-            return timeout_payload()
+            return {**timeout_payload(), **_status_parity(environ, ok=False)}
         except SourceUnavailable:
-            return unavailable_payload()
+            return {**unavailable_payload(), **_status_parity(environ, ok=False)}
         except CatalogUnavailable:
-            return failed_payload()
+            return {**failed_payload(), **_status_parity(environ, ok=False)}
         except Exception:
-            return failed_payload()
-        return format_catalog_status(
+            return {**failed_payload(), **_status_parity(environ, ok=False)}
+        payload = format_catalog_status(
             source=source,
             live_allowed=live_enabled(),
             reveal_allowed=reveal_enabled(),
             counts=counts,
             status="ok",
         )
+        return {**payload, **_status_parity(environ, ok=True)}
 
     @server.tool(
         description=(
