@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synapse-reader"
+dynamic = ["version"]
+description = "Read-only Azure Synapse serverless MCP server and standalone CLI"
+requires-python = ">=3.11"
+dependencies = ["mcp==2.1.1", "pyodbc==5.3.0"]
+
+[project.optional-dependencies]
+test = ["pytest==9.1.1"]
+
+[project.scripts]
+synapse = "synapse_reader.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["synapse_reader*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "synapse_reader.__version__"}

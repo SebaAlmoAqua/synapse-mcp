@@ -1847,6 +1847,9 @@ def _live_source_from_env() -> CatalogSource:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from .cli import reconfigure_stdio
+
+    reconfigure_stdio()
     parser = argparse.ArgumentParser(prog="synapse-reader", description=__doc__)
     parser.add_argument(
         "--demo",
