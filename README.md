@@ -554,7 +554,8 @@ and atomically replaces `current.json`, a small pointer manifest containing
 `graph_hash` that matches the snapshot's own `graph_hash`. After publishing,
 obsolete `synapse-graph-v1-<hash>.sqlite` generations in the output directory
 are best-effort pruned while the published generation and any generation
-explicitly referenced by `SYNAPSE_GRAPH_DB` are kept. Before publishing, each temporary snapshot
+explicitly referenced by `SYNAPSE_GRAPH_DB` are kept; overlapping publishes are
+serialized by a directory lock. Before publishing, each temporary snapshot
 must pass `PRAGMA quick_check`; a failing check aborts the build instead of
 publishing a corrupt store, and the final `current.json` swap retries
 `os.replace` on transient Windows file-lock errors. Graph search fails closed

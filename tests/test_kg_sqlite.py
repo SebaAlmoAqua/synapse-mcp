@@ -189,6 +189,57 @@ def test_write_prune_preserves_direct_graph_path_generation(tmp_path, monkeypatc
     assert second_sqlite.exists()
 
 
+def test_write_graph_snapshot_serializes_overlapping_publishes(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    out = tmp_path / "graph"
+    real_quick_check = store._quick_check_database
+    guard = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def slow_quick_check(db):
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.2)
+            return real_quick_check(db)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(store, "_quick_check_database", slow_quick_check)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def run(meta):
+        try:
+            barrier.wait(timeout=5)
+            nodes, edges, _ = sample_graph()
+            store.write_graph_snapshot(out, nodes, edges, meta)
+        except BaseException as exc:
+            errors.append(exc)
+
+    nodes, edges, first_meta = sample_graph()
+    _, _, second_meta = next_generation()
+    threads = [
+        threading.Thread(target=run, args=(meta,))
+        for meta in (first_meta, second_meta)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert max_active == 1
+    manifest_path = out / "current.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert (out / manifest["db_file"]).is_file()
+
+
 def test_prune_cleanup_failure_does_not_fail_publish(tmp_path, monkeypatch):
     out = tmp_path / "graph"
     _, _, _, first_sqlite, manifest_path = write_sample(out)

@@ -28,6 +28,10 @@ from .kg_model import (
 
 MAX_MANIFEST_BYTES = 64 * 1024
 _BASE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PUBLISH_LOCK_NAME = ".synapse-graph-publish.lock"
+_LOCK_RETRY_SECONDS = 0.05
+_LOCK_TIMEOUT_SECONDS = 30.0
+_LOCK_STALE_SECONDS = 300.0
 _DB_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.sqlite$")
 _REQUIRED_TABLES = frozenset({"kg_meta", "kg_nodes", "kg_edges", "kg_nodes_fts"})
 _FIELD_TABLES = frozenset({"kg_object_fields", "kg_object_fields_fts"})
@@ -208,6 +212,41 @@ def _meta_rows(meta: GraphSnapshotMeta) -> tuple[tuple[str, str], ...]:
     )
 
 
+def _acquire_publish_lock(out_dir: Path, message: str) -> Path:
+    lock_path = out_dir / _PUBLISH_LOCK_NAME
+    deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            # ponytail: age-based stale-lock recovery; switch to OS locks if multi-host
+            try:
+                stale = time.time() - lock_path.stat().st_mtime > _LOCK_STALE_SECONDS
+            except OSError:
+                stale = False
+            if stale:
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise GraphStoreError("source_error", message)
+            time.sleep(_LOCK_RETRY_SECONDS)
+            continue
+        except OSError:
+            raise GraphStoreError("source_error", message) from None
+        os.close(descriptor)
+        return lock_path
+
+
+def _release_publish_lock(lock_path: Path) -> None:
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
 def write_graph_snapshot(
     out_dir: Path,
     nodes: Sequence[GraphNode],
@@ -228,6 +267,7 @@ def write_graph_snapshot(
     ):
         raise GraphStoreError("source_error", message)
     temp_paths: list[Path] = []
+    lock_path: Path | None = None
     try:
         if not isinstance(out_dir, Path):
             raise GraphStoreError("source_error", message)
@@ -238,6 +278,7 @@ def write_graph_snapshot(
         manifest_path = out_dir / "current.json"
         _validate_path_tree(sqlite_path, message=message, expect="file")
         _validate_path_tree(manifest_path, message=message, expect="file")
+        lock_path = _acquire_publish_lock(out_dir, message)
 
         temp_sqlite = out_dir / f".{base_name}-{uuid.uuid4().hex}.tmp.sqlite"
         temp_manifest = out_dir / f".current-{uuid.uuid4().hex}.tmp"
@@ -344,6 +385,9 @@ def write_graph_snapshot(
     except (OSError, sqlite3.Error, TypeError, ValueError):
         _cleanup(temp_paths)
         raise GraphStoreError("source_error", message) from None
+    finally:
+        if lock_path is not None:
+            _release_publish_lock(lock_path)
 
 
 def _valid_db_filename(value: object) -> bool:
