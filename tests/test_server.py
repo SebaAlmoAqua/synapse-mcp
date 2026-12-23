@@ -73,8 +73,12 @@ EXPECTED_TOOLS = {
 }
 
 
+def call_result(server, name: str, arguments: dict | None = None):
+    return asyncio.run(server.call_tool(name, arguments or {}))
+
+
 def call(server, name: str, arguments: dict | None = None) -> dict:
-    result = asyncio.run(server.call_tool(name, arguments or {}))
+    result = call_result(server, name, arguments)
     return json.loads(result.content[0].text)
 
 
@@ -252,13 +256,80 @@ class _RaisingSource:
 
 
 def test_lists_exactly_the_twenty_five_tools():
+    from synapse_reader.tool_meta import TOOL_HINTS
+
     server = build_server(DemoCatalog())
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == EXPECTED_TOOLS
+    assert set(TOOL_HINTS) == EXPECTED_TOOLS
     assert len(tools) == 25
     for tool in tools:
         assert tool.description and tool.description.strip()
         assert tool.input_schema["type"] == "object"
+        assert tool.annotations is not None
+        assert (
+            tool.annotations.model_dump(by_alias=True, exclude_none=True)
+            == TOOL_HINTS[tool.name]
+        )
+
+
+def test_tool_errors_preserve_payload_and_set_is_error():
+    invalid = call_result(
+        build_server(_ForbiddenSource()), "synapse_tables", {"schema": "dbo"}
+    )
+    assert invalid.is_error is True
+    assert json.loads(invalid.content[0].text) == {
+        "error": "invalid_schema",
+        "detail": "schema must be one of: BW, IND, IND_GOLD",
+    }
+
+    unavailable = call_result(
+        build_server(_UnavailableSource(), environ={}), "synapse_tables", {}
+    )
+    assert unavailable.is_error is True
+    assert json.loads(unavailable.content[0].text) == {
+        "status": "source_unavailable",
+        "error": "source_unavailable",
+        "demo": False,
+        "detail": (
+            "Live Synapse reads are disabled or unavailable; enable "
+            "SYNAPSE_LIVE_SQL or run with --demo."
+        ),
+    }
+
+    refused = call_result(
+        build_server(DemoCatalog()),
+        "synapse_memory_record",
+        {
+            "case_id": "case_synapse_oh08_padding",
+            "status": "pending",
+            "component": "sap_material",
+            "operation": "material_master_lookup",
+            "error_code": "missing_oh08_match",
+            "evidence_ref": "synapse:oh08:2026-12-15",
+        },
+    )
+    assert refused.is_error is True
+    assert json.loads(refused.content[0].text) == {
+        "status": "source_unavailable",
+        "error": "demo_read_only",
+        "demo": True,
+        "warning": "Incident memory writes are disabled in --demo mode.",
+    }
+
+    graph = call_result(
+        build_server(DemoCatalog()), "synapse_graph_search", {"query": ""}
+    )
+    assert graph.is_error is True
+    assert json.loads(graph.content[0].text)["status"] == "error"
+    assert json.loads(graph.content[0].text)["error"] == {
+        "code": "invalid_query",
+        "message": "query must not be empty",
+    }
+
+    normal = call_result(build_server(DemoCatalog()), "synapse_catalog_status", {})
+    assert normal.is_error is False
+    assert json.loads(normal.content[0].text)["status"] == "ok"
 
 
 def test_catalog_status_demo_reports_breakdown_and_env_switches():

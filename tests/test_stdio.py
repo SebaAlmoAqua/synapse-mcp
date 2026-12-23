@@ -482,7 +482,9 @@ def test_stdio_demo_server_lists_and_calls_all_twenty_five_tools():
         assert "FakeCommentTable" not in json.dumps(view)
 
         _send(process, INVALID)
-        invalid = _payload(_reply(process, 7))
+        invalid_reply = _reply(process, 7)
+        assert invalid_reply["result"]["isError"] is True
+        invalid = _payload(invalid_reply)
         assert invalid["error"] == "invalid_schema"
 
         _send(process, MATERIAL_MASTER)
