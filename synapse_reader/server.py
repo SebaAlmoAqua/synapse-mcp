@@ -178,7 +178,10 @@ INSTRUCTIONS = (
     "SYNAPSE_MEMORY_WRITE=1; playbook reads require an absolute "
     "SYNAPSE_PLAYBOOK_DB path and writes additionally require the literal "
     "SYNAPSE_PLAYBOOK_WRITE=1. An unavailable source returns source_unavailable "
-    "with demo=false and never falls back to the synthetic demo catalog."
+    "with demo=false and never falls back to the synthetic demo catalog. For "
+    "CLI vs MCP routing, doctor, offline SQL contract gating, and export "
+    "recipes (python -B -m synapse_reader.cli), consult the "
+    "synapse-cli-vs-mcp and synapse-production-analytics skills."
 )
 
 SOURCE_UNAVAILABLE_DETAIL = (
