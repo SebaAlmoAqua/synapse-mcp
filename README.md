@@ -21,6 +21,26 @@ tools (`synapse_graph_status`, `synapse_graph_search`,
 immutable-generation SQLite structural snapshot. There is no arbitrary SQL
 execution endpoint and no user-identity or PII data access.
 
+## What's new in 0.3.0
+
+- **CLI discovery**: `python -B -m synapse_reader.cli --version` prints the
+  package version without a subcommand; `--describe` prints the CLI and tool
+  catalog as JSON with each tool's description, `properties`, and `required`
+  fields; `call <tool> --help` prints that tool's parameters, types, defaults,
+  and required list, resolving tool aliases (for example `tables` for
+  `synapse_tables`).
+- **Safe doctor-parity status fields**: `synapse_catalog_status` now includes
+  `version`, boolean `ok`, boolean `gates` flags, and boolean `stores` state
+  maps (`graph`, `memory`, `playbook`, with `configured`, `present`,
+  `readable`, plus `writable` for the two writable stores). Only booleans and
+  the version are exposed; never environment values, paths, or secrets.
+- **Opt-in audit log**: `SYNAPSE_AUDIT_LOG` enables one compact redacted audit
+  line per tool result on stderr (see Environment variables).
+- **Knowledge Graph hygiene**: graph builds best-effort prune obsolete
+  `synapse-graph-v1-<hash>.sqlite` generations in the same output directory,
+  and manifest reads now require a string `graph_hash` that must match the
+  snapshot's own `graph_hash`.
+
 ## Architecture
 
 The package follows a small hexagonal layout: pure policy and response views
@@ -125,9 +145,13 @@ fields as successful responses rather than a bare error string.
 Reports catalog source status and mode (`demo`, `live`, or `unavailable`),
 schema object counts grouped by schema and table type, a logical `server_name` alias
 (`demo-synapse` or `synapse-ondemand`), the database name, and the current `SYNAPSE_LIVE_SQL` / `SYNAPSE_REVEAL_SQL`
-switch states. Outside `--demo`, an unavailable source returns
-`status: "source_unavailable"` with `demo: false` and never falls back to the
-demo catalog.
+switch states. It also mirrors safe doctor-parity fields: `version`, boolean
+`ok`, boolean `gates` flags for the opt-in and configuration variables, and
+boolean `stores` state maps (`graph`, `memory`, `playbook`) reporting only
+`configured`, `present`, `readable`, and (for `memory` and `playbook`)
+`writable`, never paths or values. Outside `--demo`, an unavailable source
+returns `status: "source_unavailable"` with `demo: false` and never falls back
+to the demo catalog.
 
 ### `synapse_tables(schema=None, query=None, table_type="ALL", page=1, page_size=50)`
 
@@ -526,7 +550,12 @@ python -B -m synapse_reader.kg_build --out-dir C:\data\synapse-graph
 Each build writes one immutable `synapse-graph-v1-<hash>.sqlite` generation
 and atomically replaces `current.json`, a small pointer manifest containing
 `schema_version`, `db_file`, `graph_hash`, `built_at`, `source_mode`,
-`node_count`, and `edge_count`. Before publishing, each temporary snapshot
+`node_count`, and `edge_count`. Reading a manifest requires a string
+`graph_hash` that matches the snapshot's own `graph_hash`. After publishing,
+obsolete `synapse-graph-v1-<hash>.sqlite` generations in the output directory
+are best-effort pruned while the published generation and any generation
+explicitly referenced by `SYNAPSE_GRAPH_DB` are kept; overlapping publishes are
+serialized by a directory lock. Before publishing, each temporary snapshot
 must pass `PRAGMA quick_check`; a failing check aborts the build instead of
 publishing a corrupt store, and the final `current.json` swap retries
 `os.replace` on transient Windows file-lock errors. Graph search fails closed
@@ -562,6 +591,7 @@ UNC/symlink/junction paths, and never return raw OS paths.
 | `SYNAPSE_SERVER` | Synapse Serverless SQL server name. | Built-in endpoint (not exposed) |
 | `SYNAPSE_DATABASE` | Synapse database name. | `ondemand` |
 | `SYNAPSE_ODBC_DRIVER` | ODBC driver name for the Entra ID token-bound connection. | auto-detected |
+| `SYNAPSE_AUDIT_LOG` | Opt-in gate for one compact redacted audit line per tool result on stderr (`1`, `true`, `yes`, `on`). Logs only the safe tool name and `ok`/`is_error` booleans; never arguments, SQL, paths, environment values, secrets, or exception text. Any stderr write failure is ignored so tool results never change. | unset (disabled) |
 
 ## Safety boundaries
 

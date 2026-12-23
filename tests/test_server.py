@@ -8,15 +8,20 @@ import sys
 
 import pytest
 
+from synapse_reader import __version__
 from synapse_reader.contracts import (
+    SYNAPSE_DATABASE_ENV,
+    SYNAPSE_GRAPH_BUILD_ENV,
     SYNAPSE_GRAPH_DB_ENV,
     SYNAPSE_LIVE_SQL_ENV,
     SYNAPSE_MEMORY_DB_ENV,
     SYNAPSE_MEMORY_WRITE_ENV,
+    SYNAPSE_ODBC_DRIVER_ENV,
     SYNAPSE_OPERATIONAL_LOGS_ENV,
     SYNAPSE_PLAYBOOK_DB_ENV,
     SYNAPSE_PLAYBOOK_WRITE_ENV,
     SYNAPSE_REVEAL_SQL_ENV,
+    SYNAPSE_SERVER_ENV,
     CatalogUnavailable,
     ColumnInfo,
     DatasetFreshnessRecord,
@@ -352,6 +357,112 @@ def test_catalog_status_demo_reports_breakdown_and_env_switches():
     payload = call(gated, "synapse_catalog_status")
     assert payload["live_sql_enabled"] is True
     assert payload["reveal_sql_enabled"] is True
+
+
+def test_catalog_status_demo_reports_doctor_parity_without_leaking(tmp_path):
+    memory_file = tmp_path / "memory.sqlite"
+    playbook_file = tmp_path / "playbook.sqlite"
+    graph_file = tmp_path / "graph.sqlite"
+    for path in (memory_file, playbook_file, graph_file):
+        path.write_text("", encoding="utf-8")
+
+    server = build_server(
+        DemoCatalog(),
+        environ={
+            SYNAPSE_LIVE_SQL_ENV: "1",
+            SYNAPSE_REVEAL_SQL_ENV: "1",
+            SYNAPSE_OPERATIONAL_LOGS_ENV: "1",
+            SYNAPSE_MEMORY_WRITE_ENV: "1",
+            SYNAPSE_PLAYBOOK_WRITE_ENV: "1",
+            SYNAPSE_GRAPH_BUILD_ENV: "1",
+            SYNAPSE_SERVER_ENV: "secret-host-xyz.internal",
+            SYNAPSE_DATABASE_ENV: "secretdbname",
+            SYNAPSE_ODBC_DRIVER_ENV: "SecretDriverName",
+            SYNAPSE_MEMORY_DB_ENV: str(memory_file),
+            SYNAPSE_PLAYBOOK_DB_ENV: str(playbook_file),
+            SYNAPSE_GRAPH_DB_ENV: str(graph_file),
+        },
+    )
+    payload = call(server, "synapse_catalog_status")
+
+    assert payload["status"] == "ok"
+    assert payload["mode"] == "demo"
+    assert payload["demo"] is True
+    assert payload["live_sql_enabled"] is True
+    assert payload["reveal_sql_enabled"] is True
+    assert sum(item["count"] for item in payload["schemas"]) == 8
+    assert payload["version"] == __version__
+    assert payload["ok"] is True
+    assert payload["gates"] == {
+        "SYNAPSE_LIVE_SQL": True,
+        "SYNAPSE_OPERATIONAL_LOGS": True,
+        "SYNAPSE_REVEAL_SQL": True,
+        "SYNAPSE_MEMORY_WRITE": True,
+        "SYNAPSE_PLAYBOOK_WRITE": True,
+        "SYNAPSE_GRAPH_BUILD": True,
+        "SYNAPSE_SERVER": True,
+        "SYNAPSE_DATABASE": True,
+        "SYNAPSE_ODBC_DRIVER": True,
+    }
+    for store in ("graph", "memory", "playbook"):
+        state = payload["stores"][store]
+        assert state["configured"] is True
+        assert state["present"] is True
+        assert state["readable"] is True
+        assert ("writable" in state) is (store != "graph")
+        if store != "graph":
+            assert state["writable"] is True
+    raw = json.dumps(payload)
+    for secret in (
+        str(tmp_path),
+        "secret-host-xyz.internal",
+        "secretdbname",
+        "SecretDriverName",
+    ):
+        assert secret not in raw
+
+
+def test_catalog_status_parity_in_unavailable_and_error_modes():
+    unavailable = build_server(_UnavailableSource(), environ={})
+    status = call(unavailable, "synapse_catalog_status")
+    assert status["status"] == "source_unavailable"
+    assert status["demo"] is False
+    assert status["mode"] == "unavailable"
+    assert status["schemas"] == []
+    assert status["version"] == __version__
+    assert status["ok"] is False
+    assert status["gates"] == {
+        "SYNAPSE_LIVE_SQL": False,
+        "SYNAPSE_OPERATIONAL_LOGS": False,
+        "SYNAPSE_REVEAL_SQL": False,
+        "SYNAPSE_MEMORY_WRITE": False,
+        "SYNAPSE_PLAYBOOK_WRITE": False,
+        "SYNAPSE_GRAPH_BUILD": False,
+        "SYNAPSE_SERVER": False,
+        "SYNAPSE_DATABASE": False,
+        "SYNAPSE_ODBC_DRIVER": False,
+    }
+    for store in ("graph", "memory", "playbook"):
+        state = status["stores"][store]
+        assert state["configured"] is False
+        assert state["present"] is False
+        assert state["readable"] is False
+
+    failing = build_server(
+        _RaisingSource(CatalogUnavailable("SECRET-CATALOG-TEXT")),
+        environ={SYNAPSE_LIVE_SQL_ENV: "1"},
+    )
+    error = call(failing, "synapse_catalog_status")
+    assert error["status"] == "source_error"
+    assert error["error"] == "source_error"
+    assert error["demo"] is False
+    assert error["detail"] == "Catalog read failed."
+    assert error["version"] == __version__
+    assert error["ok"] is False
+    assert error["gates"]["SYNAPSE_LIVE_SQL"] is True
+    assert error["stores"]["memory"]["configured"] is False
+    raw = json.dumps(error)
+    assert "SECRET" not in raw
 
 
 def test_tables_demo_lists_filters_and_pages_with_exact_boundaries():

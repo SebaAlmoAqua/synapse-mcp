@@ -7,6 +7,7 @@ imported until a subcommand that actually needs the server runtime runs.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import csv
 import io
@@ -15,6 +16,7 @@ import os
 import pathlib
 import platform
 import sys
+from collections.abc import Mapping
 
 _POLICY_ERRORS = frozenset(
     {
@@ -181,18 +183,102 @@ def _emit_error(code: str, detail: str, *, compact: bool = False) -> None:
     _write(format_payload(payload, "json", compact=compact))
 
 
+def _extract_json_schema(node: ast.expr) -> dict | None:
+    if not isinstance(node, ast.Subscript):
+        return None
+    parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else []
+    for part in parts:
+        if not isinstance(part, ast.Call) or not part.args:
+            continue
+        func = part.func
+        name = (
+            func.id
+            if isinstance(func, ast.Name)
+            else func.attr
+            if isinstance(func, ast.Attribute)
+            else ""
+        )
+        if name != "WithJsonSchema":
+            continue
+        try:
+            schema = ast.literal_eval(part.args[0])
+        except (ValueError, SyntaxError):
+            return None
+        if isinstance(schema, dict):
+            return schema
+    return None
+
+
+def _tool_schemas() -> dict[str, dict]:
+    """Read parameter schemas from server.py without importing MCP/pydantic."""
+    source = pathlib.Path(__file__).with_name("server.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(source)
+    annotations: dict[str, dict] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id.startswith("_"):
+            schema = _extract_json_schema(node.value)
+            if schema is not None:
+                annotations[target.id] = schema
+    schemas: dict[str, dict] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith(
+            "synapse_"
+        ):
+            continue
+        description = ""
+        for decorator in node.decorator_list:
+            if not isinstance(decorator, ast.Call):
+                continue
+            for keyword in decorator.keywords:
+                if keyword.arg == "description":
+                    description = ast.literal_eval(keyword.value)
+        args = node.args.args
+        defaults = node.args.defaults
+        first_default = len(args) - len(defaults)
+        properties: dict[str, dict] = {}
+        required: list[str] = []
+        for index, arg in enumerate(args):
+            annotation = arg.annotation
+            name = annotation.id if isinstance(annotation, ast.Name) else ""
+            prop = dict(annotations.get(name, {}))
+            if index < first_default:
+                required.append(arg.arg)
+            else:
+                prop["default"] = ast.literal_eval(
+                    defaults[index - first_default]
+                )
+            prop["title"] = arg.arg.replace("_", " ").title()
+            properties[arg.arg] = prop
+        schemas[node.name] = {
+            "description": description,
+            "properties": properties,
+            "required": required,
+        }
+    return schemas
+
+
 def _describe_payload() -> dict:
     from . import __version__
     from .tool_meta import TOOL_HINTS
 
+    schemas = _tool_schemas()
     commands = []
     for name, annotations in TOOL_HINTS.items():
         alias = name[len("synapse_"):] if name.startswith("synapse_") else name
+        schema = schemas.get(name, {})
         commands.append(
             {
                 "name": name,
                 "alias": alias,
+                "description": schema.get("description", ""),
                 "annotations": dict(annotations),
+                "properties": schema.get("properties", {}),
+                "required": schema.get("required", []),
             }
         )
     return {
@@ -204,9 +290,14 @@ def _describe_payload() -> dict:
 
 
 def _store_state(
-    env_name: str, resolver, *, writable: bool = False
+    env_name: str,
+    resolver,
+    *,
+    writable: bool = False,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, bool]:
-    raw = os.environ.get(env_name)
+    source = os.environ if environ is None else environ
+    raw = source.get(env_name)
     configured = isinstance(raw, str) and bool(raw.strip())
     path = None
     if configured:
@@ -470,12 +561,20 @@ def _run_call(args: argparse.Namespace) -> int:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
     parser = argparse.ArgumentParser(
         prog="synapse",
         description=(
             "Standalone read-only CLI for the Synapse MCP catalog and "
             "bounded SAP evidence tools."
         ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"synapse {__version__}",
+        help="print the package version and exit",
     )
     parser.add_argument(
         "--demo",
@@ -569,7 +668,7 @@ def _split_kg_build(
         if token.startswith("--format="):
             index += 1
             continue
-        if token in ("--demo", "--compact", "--describe"):
+        if token in ("--demo", "--compact", "--describe", "--version"):
             index += 1
             continue
         if token == "kg-build":
@@ -578,9 +677,79 @@ def _split_kg_build(
     return None
 
 
+def _help_tool_name(tokens: list[str]) -> str | None:
+    if "--help" not in tokens:
+        return None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--format":
+            index += 2
+            continue
+        if token.startswith("--format=") or token in (
+            "--demo",
+            "--compact",
+            "--describe",
+            "--version",
+        ):
+            index += 1
+            continue
+        break
+    if index >= len(tokens) or tokens[index] != "call":
+        return None
+    rest = tokens[index + 1 :]
+    if len(rest) < 2 or rest[0].startswith("-") or "--help" not in rest[1:]:
+        return None
+    return rest[0]
+
+
+def _schema_type_label(schema: dict) -> str:
+    if isinstance(schema.get("type"), str):
+        return schema["type"]
+    variants = schema.get("anyOf")
+    if isinstance(variants, list):
+        names = [
+            str(item.get("type", "any"))
+            for item in variants
+            if isinstance(item, dict)
+        ]
+        if names:
+            return " | ".join(names)
+    return "any"
+
+
+def _format_tool_help(name: str, schema: dict) -> str:
+    properties = schema.get("properties", {})
+    required = schema.get("required", [])
+    lines = [name, "", schema.get("description", ""), "", "Parameters:"]
+    if properties:
+        for param, prop in properties.items():
+            flags = ["required" if param in required else "optional"]
+            if "default" in prop:
+                flags.append(f"default: {json.dumps(prop['default'])}")
+            detail = ", ".join([_schema_type_label(prop), *flags])
+            lines.append(f"  {param} ({detail})")
+    else:
+        lines.append("  none")
+    lines.extend(["", "Required: " + (", ".join(required) or "none")])
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     reconfigure_stdio()
     tokens = list(sys.argv[1:] if argv is None else argv)
+    help_tool = _help_tool_name(tokens)
+    if help_tool is not None:
+        resolved = _resolve_tool_name(help_tool)
+        if resolved is None:
+            _emit_error(
+                "invalid_tool",
+                f"unknown tool: {help_tool}",
+                compact="--compact" in tokens,
+            )
+            return 2
+        _write(_format_tool_help(resolved, _tool_schemas().get(resolved, {})))
+        return 0
     kg_remainder: list[str] | None = None
     parse_tokens = tokens
     split = _split_kg_build(tokens)

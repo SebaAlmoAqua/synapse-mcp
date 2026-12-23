@@ -22,11 +22,16 @@ from .kg_model import (
     ObjectField,
     READABLE_SCHEMA_VERSIONS,
     canonical_object_fields,
+    graph_db_path,
     validate_graph_path_str,
 )
 
 MAX_MANIFEST_BYTES = 64 * 1024
 _BASE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PUBLISH_LOCK_NAME = ".synapse-graph-publish.lock"
+_LOCK_RETRY_SECONDS = 0.05
+_LOCK_TIMEOUT_SECONDS = 30.0
+_LOCK_STALE_SECONDS = 300.0
 _DB_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.sqlite$")
 _REQUIRED_TABLES = frozenset({"kg_meta", "kg_nodes", "kg_edges", "kg_nodes_fts"})
 _FIELD_TABLES = frozenset({"kg_object_fields", "kg_object_fields_fts"})
@@ -145,6 +150,49 @@ def _replace_atomically(src: Path, dst: Path, retries: int = 5) -> None:
             time.sleep(0.05 * (attempt + 1))
 
 
+def _direct_generation_name(out_dir: Path) -> str | None:
+    """Name of a generation explicitly referenced by SYNAPSE_GRAPH_DB, if local."""
+    try:
+        configured = graph_db_path()
+    except GraphValidationError:
+        return None
+    if configured is None:
+        return None
+    try:
+        if configured.resolve().parent != out_dir.resolve():
+            return None
+    except OSError:
+        return None
+    return configured.name
+
+
+def _prune_obsolete_generations(
+    out_dir: Path, base_name: str, keep_name: str
+) -> None:
+    """Best-effort removal of stale matching generation files; never follows links."""
+    pattern = re.compile(rf"^{re.escape(base_name)}-v1-[0-9a-f]{{16}}\.sqlite$")
+    isjunction = getattr(os.path, "isjunction", None)
+    keep = {keep_name}
+    direct = _direct_generation_name(out_dir)
+    if direct is not None:
+        keep.add(direct)
+    try:
+        entries = list(out_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name in keep or pattern.fullmatch(entry.name) is None:
+            continue
+        try:
+            if entry.is_symlink() or (isjunction is not None and isjunction(entry)):
+                continue
+            if not stat.S_ISREG(entry.lstat().st_mode):
+                continue
+            entry.unlink()
+        except OSError:
+            continue
+
+
 def _meta_rows(meta: GraphSnapshotMeta) -> tuple[tuple[str, str], ...]:
     return (
         ("schema_version", meta.schema_version),
@@ -162,6 +210,41 @@ def _meta_rows(meta: GraphSnapshotMeta) -> tuple[tuple[str, str], ...]:
             json.dumps(meta.counts_by_edge_kind, sort_keys=True, separators=(",", ":")),
         ),
     )
+
+
+def _acquire_publish_lock(out_dir: Path, message: str) -> Path:
+    lock_path = out_dir / _PUBLISH_LOCK_NAME
+    deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            # ponytail: age-based stale-lock recovery; switch to OS locks if multi-host
+            try:
+                stale = time.time() - lock_path.stat().st_mtime > _LOCK_STALE_SECONDS
+            except OSError:
+                stale = False
+            if stale:
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise GraphStoreError("source_error", message)
+            time.sleep(_LOCK_RETRY_SECONDS)
+            continue
+        except OSError:
+            raise GraphStoreError("source_error", message) from None
+        os.close(descriptor)
+        return lock_path
+
+
+def _release_publish_lock(lock_path: Path) -> None:
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
 
 
 def write_graph_snapshot(
@@ -184,6 +267,7 @@ def write_graph_snapshot(
     ):
         raise GraphStoreError("source_error", message)
     temp_paths: list[Path] = []
+    lock_path: Path | None = None
     try:
         if not isinstance(out_dir, Path):
             raise GraphStoreError("source_error", message)
@@ -194,6 +278,7 @@ def write_graph_snapshot(
         manifest_path = out_dir / "current.json"
         _validate_path_tree(sqlite_path, message=message, expect="file")
         _validate_path_tree(manifest_path, message=message, expect="file")
+        lock_path = _acquire_publish_lock(out_dir, message)
 
         temp_sqlite = out_dir / f".{base_name}-{uuid.uuid4().hex}.tmp.sqlite"
         temp_manifest = out_dir / f".current-{uuid.uuid4().hex}.tmp"
@@ -292,6 +377,7 @@ def write_graph_snapshot(
             handle.flush()
             os.fsync(handle.fileno())
         _replace_atomically(temp_manifest, manifest_path)
+        _prune_obsolete_generations(out_dir, base_name, sqlite_path.name)
         return sqlite_path, manifest_path
     except GraphStoreError:
         _cleanup(temp_paths)
@@ -299,6 +385,9 @@ def write_graph_snapshot(
     except (OSError, sqlite3.Error, TypeError, ValueError):
         _cleanup(temp_paths)
         raise GraphStoreError("source_error", message) from None
+    finally:
+        if lock_path is not None:
+            _release_publish_lock(lock_path)
 
 
 def _valid_db_filename(value: object) -> bool:
@@ -327,6 +416,8 @@ def _read_manifest(manifest_path: Path, message: str) -> dict[str, Any]:
     ):
         raise GraphStoreError("source_error", message)
     if not _valid_db_filename(data.get("db_file")):
+        raise GraphStoreError("source_error", message)
+    if not isinstance(data.get("graph_hash"), str):
         raise GraphStoreError("source_error", message)
     return data
 
@@ -404,7 +495,7 @@ def open_graph_readonly(
                 if manifest.get("schema_version") != version:
                     raise GraphStoreError("source_error", message)
                 expected_hash = manifest.get("graph_hash")
-                if expected_hash is not None and meta.get("graph_hash") != expected_hash:
+                if not isinstance(expected_hash, str) or meta.get("graph_hash") != expected_hash:
                     raise GraphStoreError("source_error", message)
             yield db, sqlite_path, meta
     except GraphStoreError:
