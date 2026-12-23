@@ -545,6 +545,7 @@ class DatasetFreshnessRecord:
     latest_marker: str | None = None
     marker_kind: str = "date"
     row_present: bool = False
+    failure_code: str | None = None
 
 
 @dataclass(frozen=True)

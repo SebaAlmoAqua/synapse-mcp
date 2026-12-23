@@ -761,3 +761,23 @@ def test_freshness_rim_stock_uses_live_spanish_calmonth_column():
     records = source(conn)[0].fetch_dataset_freshness(datasets=("rim_stock",))
     assert records[0].latest_marker == "202612"
     assert "[Año_natural/Mes]" in conn.calls[-1][0]
+
+
+def test_freshness_isolates_dataset_query_error_and_redacts():
+    conn = Connection(Error("HY000 " + SECRET), [(date(2026, 1, 1),)])
+    records = source(conn)[0].fetch_dataset_freshness(datasets=("pt_stock", "oh08"))
+    assert [record.dataset for record in records] == ["pt_stock", "oh08"]
+    assert records[0].latest_marker is None and records[0].row_present is False
+    assert records[0].failure_code == "source_error"
+    assert records[1].latest_marker == "2026-01-01" and records[1].row_present is True
+    assert records[1].failure_code is None
+    assert SECRET not in repr(records)
+
+
+def test_freshness_isolates_timeout_as_source_timeout():
+    conn = Connection(Error("HYT00 " + SECRET), [(date(2026, 1, 1),)])
+    records = source(conn)[0].fetch_dataset_freshness(datasets=("pt_stock", "oh08"))
+    assert records[0].failure_code == "source_timeout"
+    assert records[0].latest_marker is None and records[0].row_present is False
+    assert records[1].latest_marker == "2026-01-01"
+    assert SECRET not in repr(records)

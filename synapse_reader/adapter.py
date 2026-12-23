@@ -995,21 +995,37 @@ class SynapseCatalog(CatalogSource):
             for key in datasets:
                 name, kind, sql = _FRESHNESS[key]
                 try:
-                    cursor.execute(sql)
-                    marker = cursor.fetchone()[0]
+                    try:
+                        cursor.execute(sql)
+                        marker = cursor.fetchone()[0]
+                    except Exception as error:
+                        fallback = _FRESHNESS_FALLBACKS.get(key)
+                        if (
+                            fallback is None
+                            or odbc_error is None
+                            or not isinstance(error, odbc_error)
+                            or _is_timeout(error)
+                        ):
+                            raise
+                        name, fallback_sql = fallback
+                        cursor.execute(fallback_sql)
+                        marker = cursor.fetchone()[0]
+                    records.append(
+                        DatasetFreshnessRecord(
+                            key, name, _text(marker), kind, marker is not None
+                        )
+                    )
                 except Exception as error:
-                    fallback = _FRESHNESS_FALLBACKS.get(key)
-                    if (
-                        fallback is None
-                        or odbc_error is None
-                        or not isinstance(error, odbc_error)
-                        or _is_timeout(error)
-                    ):
+                    if odbc_error is None or not isinstance(error, odbc_error):
                         raise
-                    name, fallback_sql = fallback
-                    cursor.execute(fallback_sql)
-                    marker = cursor.fetchone()[0]
-                records.append(DatasetFreshnessRecord(key, name, _text(marker), kind, marker is not None))
+                    failure_code = (
+                        "source_timeout" if _is_timeout(error) else "source_error"
+                    )
+                    records.append(
+                        DatasetFreshnessRecord(
+                            key, name, None, kind, False, failure_code
+                        )
+                    )
         return tuple(records)
 
     def _operational_request(self, start, end, source, **filters):

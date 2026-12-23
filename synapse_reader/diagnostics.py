@@ -61,6 +61,11 @@ DOWNTIME_PM_WARNING = (
 
 MAX_FRESHNESS_DAYS = 365
 _ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_ISO_DATETIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    r"(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+    r"(?:Z|[+-][0-9]{2}:[0-9]{2})?)?"
+)
 _CALMONTH_RE = re.compile(r"[0-9]{6}")
 _EQUIPMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,40}")
 _FORBIDDEN_TEXT_TOKENS = ("--", ";", "'", '"', "/*", "*/")
@@ -326,10 +331,10 @@ def validate_downtime_pm_request(
 
 
 def _parse_date_marker(value: object) -> date | None:
-    if not _is_ascii_text(value) or not _ISO_DATE_RE.fullmatch(value):
+    if not _is_ascii_text(value) or not _ISO_DATETIME_RE.fullmatch(value):
         return None
     try:
-        return date.fromisoformat(value)
+        return date.fromisoformat(value[:10])
     except ValueError:
         return None
 
@@ -349,9 +354,12 @@ def _freshness_entry(
 ) -> dict[str, Any]:
     marker = record.latest_marker
     kind = (record.marker_kind or "date").strip().lower()
-    state = "empty_or_unavailable"
+    failure_code = getattr(record, "failure_code", None)
+    state = "unavailable" if failure_code else "empty_or_unavailable"
     age_days: int | None = None
-    if record.row_present and isinstance(marker, str) and marker:
+    if failure_code:
+        pass
+    elif record.row_present and isinstance(marker, str) and marker:
         if kind == "calmonth":
             parsed = _parse_calmonth_marker(marker)
             if parsed is not None:
@@ -387,7 +395,7 @@ def _freshness_entry(
                         else "stale_critical"
                     )
                     age_days = delta_days
-    return {
+    entry = {
         "dataset": record.dataset,
         "source_object": record.source_object,
         "latest_marker": marker,
@@ -396,6 +404,9 @@ def _freshness_entry(
         "state": state,
         "age_days": age_days,
     }
+    if failure_code:
+        entry["failure_code"] = failure_code
+    return entry
 
 
 def format_freshness_response(
@@ -410,7 +421,7 @@ def format_freshness_response(
     has_present = False
     for entry in entries:
         counts[entry["state"]] = counts.get(entry["state"], 0) + 1
-        if entry["state"] != "empty_or_unavailable":
+        if entry["state"] not in ("empty_or_unavailable", "unavailable"):
             has_present = True
     summary_by_state = {
         state: {"count": counts[state]} for state in sorted(counts)

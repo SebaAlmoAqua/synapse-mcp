@@ -847,3 +847,57 @@ def test_demo_labels_filter_then_order_before_cap(monkeypatch):
     ))
     (first,), more = DemoCatalog().fetch_label_anomalies(plant="A060", max_rows=1)
     assert first.label_number == "2" and more
+
+
+def test_freshness_parses_datetime_markers():
+    records = [
+        DatasetFreshnessRecord("vmb51", "IND.vMB51", "2026-01-30T12:00:00", "date", True),
+        DatasetFreshnessRecord("pt_stock", "BW.Stock", "2026-01-30 08:15:00", "date", True),
+    ]
+    payload = format_freshness_response(
+        records=records, reference_date=date(2026, 2, 1), demo=False
+    )
+    by_dataset = {item["dataset"]: item for item in payload["datasets"]}
+    assert by_dataset["vmb51"]["state"] == "fresh"
+    assert by_dataset["vmb51"]["age_days"] == 2
+    assert by_dataset["pt_stock"]["state"] == "fresh"
+    assert by_dataset["pt_stock"]["age_days"] == 2
+
+
+@pytest.mark.parametrize("marker", ["2026-1-30", "2026-01-30Tbad"])
+def test_freshness_rejects_malformed_date_markers(marker):
+    record = DatasetFreshnessRecord("vmb51", "IND.vMB51", marker, "date", True)
+    payload = format_freshness_response(
+        records=[record], reference_date=date(2026, 2, 1), demo=False
+    )
+    assert payload["datasets"][0]["state"] == "empty_or_unavailable"
+
+
+def test_freshness_records_failure_code_unavailable_and_status():
+    failed = DatasetFreshnessRecord(
+        "pt_stock", "BW.Stock", None, "date", False, "source_error"
+    )
+    healthy = DatasetFreshnessRecord(
+        "vmb51", "IND.vMB51", "2026-01-30", "date", True
+    )
+    payload = format_freshness_response(
+        records=[failed, healthy], reference_date=date(2026, 2, 1), demo=False
+    )
+    by_dataset = {item["dataset"]: item for item in payload["datasets"]}
+    assert by_dataset["pt_stock"]["state"] == "unavailable"
+    assert by_dataset["pt_stock"]["failure_code"] == "source_error"
+    assert payload["status"] == "ok"
+    assert payload["summary_by_state"]["unavailable"]["count"] == 1
+
+    all_down = format_freshness_response(
+        records=[
+            DatasetFreshnessRecord(
+                "pt_stock", "BW.Stock", None, "date", False, "source_timeout"
+            ),
+            DatasetFreshnessRecord("vmb51", "IND.vMB51", None, "date", False),
+        ],
+        reference_date=date(2026, 2, 1),
+        demo=False,
+    )
+    assert all_down["status"] == "no_matching_evidence"
+    assert all_down["summary_by_state"]["unavailable"]["count"] == 1
