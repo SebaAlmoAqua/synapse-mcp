@@ -618,6 +618,26 @@ $env:SYNAPSE_OPERATIONAL_LOGS = "1"
 python -B -m synapse_reader
 ```
 
+### Standalone CLI (`synapse`)
+
+The repository ships `pyproject.toml` exposing the `synapse` console script (also runnable via `python -B -m synapse_reader.cli`) with stdlib `argparse` only (no extra dependencies). `--help`, `--describe`, `doctor`, and `analyze` never import `mcp` or open live SQL connections:
+
+```powershell
+# Local boolean diagnostics (gates and store readiness; no SQL or secrets)
+python -B -m synapse_reader.cli --demo doctor
+
+# Local static SQL contract analysis from stdin or file
+"SELECT TOP (5) id_material FROM IND.vMB51 WHERE id_material = '1'" | python -B -m synapse_reader.cli analyze --sql-file -
+
+# Tool catalog and MCP annotations
+python -B -m synapse_reader.cli --describe
+
+# Invoke any MCP tool in --demo mode with json/jsonl/table/csv output
+python -B -m synapse_reader.cli --demo --format table call tables --arg schema=IND
+```
+
+Exit codes: `0` success, `1` domain negative / source failure, `2` usage or validation error, `3` policy gate blocked (`demo_read_only`, `catalog_unavailable`, etc.), `4` redacted unexpected internal error.
+
 ## Tests
 
 Run from the repository root:
