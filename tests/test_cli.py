@@ -480,3 +480,67 @@ def test_reconfigure_stdio_is_importable_and_idempotent():
 
     reconfigure_stdio()
     reconfigure_stdio()
+
+
+def test_version_flag_prints_package_version_without_subcommand():
+    from synapse_reader import __version__
+
+    proc = _run_isolated(["--version"])
+    assert proc.returncode == 0, proc.stderr
+    assert __version__ in proc.stdout
+    _assert_isolated(proc)
+
+    with_flags = _run_isolated(["--demo", "--compact", "--version"])
+    assert with_flags.returncode == 0, with_flags.stderr
+    assert __version__ in with_flags.stdout
+    _assert_isolated(with_flags)
+
+
+def test_describe_exposes_tool_properties_and_required_from_server_schemas():
+    from synapse_reader.demo import DemoCatalog
+    from synapse_reader.server import build_server
+
+    proc = _run_isolated(["--describe"])
+    assert proc.returncode == 0, proc.stderr
+    _assert_isolated(proc)
+    described = json.loads(proc.stdout)
+
+    tools = asyncio.run(build_server(DemoCatalog()).list_tools())
+    server_schemas = {
+        tool.name: (tool.description, tool.input_schema) for tool in tools
+    }
+    assert len(described["commands"]) == 25
+    for command in described["commands"]:
+        description, schema = server_schemas[command["name"]]
+        assert command["description"] == description
+        assert command["properties"] == schema["properties"]
+        assert command["required"] == schema.get("required", [])
+
+    columns = next(
+        command
+        for command in described["commands"]
+        if command["name"] == "synapse_columns"
+    )
+    assert columns["properties"]["table"]["type"] == "string"
+    assert columns["required"] == ["table"]
+
+
+def test_call_tool_help_prints_name_description_and_parameters_without_mcp():
+    proc = _run_isolated(["call", "columns", "--help"])
+    assert proc.returncode == 0, proc.stderr
+    _assert_isolated(proc)
+    text = proc.stdout
+    assert "synapse_columns" in text
+    assert "List paginated column metadata" in text
+    assert "table" in text
+    assert "required" in text.lower()
+
+    full_proc = _run_isolated(["call", "synapse_graph_status", "--help"])
+    assert full_proc.returncode == 0, full_proc.stderr
+    _assert_isolated(full_proc)
+    assert "synapse_graph_status" in full_proc.stdout
+    assert "Knowledge Graph snapshot status" in full_proc.stdout
+
+    unknown = _run_cli(["call", "not_a_tool", "--help"])
+    assert unknown.returncode == 2, unknown.stderr
+    assert json.loads(unknown.stdout)["error"] == "invalid_tool"
