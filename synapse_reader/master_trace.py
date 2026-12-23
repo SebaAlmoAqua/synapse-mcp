@@ -27,6 +27,7 @@ from .contracts import (
 MAX_MATERIAL_IDS = 36
 MAX_MATERIAL_WINDOW_DAYS = 366
 MAX_PT_LOT_WINDOW_DAYS = 180
+MAX_LOT_WINDOW_DAYS = MAX_PT_LOT_WINDOW_DAYS
 DEFAULT_MATERIAL_WINDOW_DAYS = 30
 MAX_ORDER_WINDOW_DAYS = 90
 PRODUCT_360_MAX_DAYS = MAX_ORDER_WINDOW_DAYS
@@ -178,6 +179,21 @@ def validate_date_window(
     return start_date.isoformat(), end_date.isoformat()
 
 
+def _required_date_window(
+    window_start: object,
+    window_end: object,
+    *,
+    max_days: int,
+    detail: str,
+) -> tuple[str, str]:
+    start, end = validate_date_window(
+        window_start, window_end, max_days=max_days, default_days=None
+    )
+    if start is None:
+        raise SynapseQueryError("invalid_window", detail)
+    return start, end
+
+
 def validate_oh08_window(
     window_start: object, window_end: object
 ) -> tuple[str, str]:
@@ -209,11 +225,11 @@ def validate_pt_lot_summary_request(
     material_code = (
         None if material_id is None else normalize_sap_material_id(material_id)
     )
-    start, end = validate_date_window(
+    start, end = _required_date_window(
         window_start,
         window_end,
         max_days=MAX_PT_LOT_WINDOW_DAYS,
-        default_days=None,
+        detail="Both window_start and window_end are required for PT lot summary",
     )
     rows = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
     return {
@@ -221,6 +237,32 @@ def validate_pt_lot_summary_request(
         "material_id": material_code,
         "window_start": start,
         "window_end": end,
+        "max_rows": rows,
+    }
+
+
+def validate_lot_trace_request(
+    lot: object,
+    window_start: object = None,
+    window_end: object = None,
+    include_harvest_f5: object = True,
+    max_rows: object = 50,
+) -> dict[str, Any]:
+    """Validate one lot-trace request with a mandatory bounded date window."""
+    lot_code = validate_lot_code(lot)
+    harvest_flag = validate_strict_bool(include_harvest_f5, "include_harvest_f5")
+    rows = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+    start, end = _required_date_window(
+        window_start,
+        window_end,
+        max_days=MAX_LOT_WINDOW_DAYS,
+        detail="Both window_start and window_end are required for lot trace",
+    )
+    return {
+        "lot": lot_code,
+        "window_start": start,
+        "window_end": end,
+        "include_harvest_f5": harvest_flag,
         "max_rows": rows,
     }
 
@@ -580,6 +622,8 @@ def _unique_cages(records: Sequence[Any]) -> list[str]:
 def format_lot_trace_response(
     *,
     lot: str,
+    window_start: str | None = None,
+    window_end: str | None = None,
     pt_records: Sequence[PtLotSummaryRecord],
     accounting_records: Sequence[LotAccountingRecord],
     harvest_records: Sequence[HarvestF5Record],
@@ -628,6 +672,8 @@ def format_lot_trace_response(
         "status": status,
         "demo": bool(demo),
         "lot": lot,
+        "window_start": window_start,
+        "window_end": window_end,
         "include_harvest_f5": bool(include_harvest_f5),
         "truncated": incomplete or harvest_truncated,
         "pt_total_kilos": pt_total_kilos,

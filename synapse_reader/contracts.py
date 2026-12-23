@@ -676,11 +676,21 @@ class CatalogSource(Protocol):
     ) -> tuple[tuple[PtLotSummaryRecord, ...], bool]: ...
 
     def fetch_lot_accounting(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[LotAccountingRecord, ...], bool]: ...
 
     def fetch_harvest_f5(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[HarvestF5Record, ...], bool]: ...
 
     def fetch_mb51_summary(

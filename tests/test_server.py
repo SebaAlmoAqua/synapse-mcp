@@ -787,12 +787,30 @@ class _TraceAvailableSource:
             False,
         )
 
-    def fetch_lot_accounting(self, *, lot, max_rows=50):
-        self.calls.append(("fetch_lot_accounting", {"lot": lot, "max_rows": max_rows}))
+    def fetch_lot_accounting(self, *, lot, window_start=None, window_end=None,
+                             max_rows=50):
+        self.calls.append((
+            "fetch_lot_accounting",
+            {
+                "lot": lot,
+                "window_start": window_start,
+                "window_end": window_end,
+                "max_rows": max_rows,
+            },
+        ))
         return ((LotAccountingRecord(lot=lot, kilos=10.0, cases=1.0),), False)
 
-    def fetch_harvest_f5(self, *, lot, max_rows=50):
-        self.calls.append(("fetch_harvest_f5", {"lot": lot, "max_rows": max_rows}))
+    def fetch_harvest_f5(self, *, lot, window_start=None, window_end=None,
+                         max_rows=50):
+        self.calls.append((
+            "fetch_harvest_f5",
+            {
+                "lot": lot,
+                "window_start": window_start,
+                "window_end": window_end,
+                "max_rows": max_rows,
+            },
+        ))
         return (
             (HarvestF5Record(record_id=1, lot_traceable=lot, cert_ggn="GGN-1"),),
             False,
@@ -952,10 +970,15 @@ def test_order_status_rejects_invalid_inputs_before_source(arguments, expected_c
 
 def test_lot_trace_tool_demo_and_validation():
     server = build_server(DemoCatalog())
-    payload = call(server, "synapse_lot_trace", {"lot": "LOT-2026-001"})
+    window = {"window_start": "2026-01-01", "window_end": "2026-02-01"}
+    payload = call(
+        server, "synapse_lot_trace", {"lot": "LOT-2026-001", **window}
+    )
     assert payload["status"] == "ok"
     assert payload["demo"] is True
     assert payload["lot"] == "LOT-2026-001"
+    assert payload["window_start"] == "2026-01-01"
+    assert payload["window_end"] == "2026-02-01"
     assert payload["findings"] == []
     assert payload["pt_total_kilos"] == 1200.0
     assert payload["accounting_total_kilos"] == 1200.0
@@ -965,7 +988,7 @@ def test_lot_trace_tool_demo_and_validation():
     without_f5 = call(
         server,
         "synapse_lot_trace",
-        {"lot": "LOT-2026-001", "include_harvest_f5": False},
+        {"lot": "LOT-2026-001", "include_harvest_f5": False, **window},
     )
     assert without_f5["harvest_f5_records"] == []
     assert "missing_harvest_f5_evidence" not in without_f5["findings"]
@@ -979,6 +1002,33 @@ def test_lot_trace_tool_demo_and_validation():
         ({"lot": "--"}, "invalid_lot"),
         ({"lot": "LOT..1"}, "invalid_lot"),
         ({"lot": "x" * 41}, "invalid_lot"),
+        ({"lot": "LOT-2026-001"}, "invalid_window"),
+        ({"lot": "LOT-2026-001", "window_start": "2026-01-01"}, "invalid_window"),
+        ({"lot": "LOT-2026-001", "window_end": "2026-02-01"}, "invalid_window"),
+        (
+            {
+                "lot": "LOT-2026-001",
+                "window_start": "2026-01-01",
+                "window_end": "2026-07-01",
+            },
+            "invalid_window",
+        ),
+        (
+            {
+                "lot": "LOT-2026-001",
+                "window_start": "2026-02-01",
+                "window_end": "2026-01-01",
+            },
+            "invalid_window",
+        ),
+        (
+            {
+                "lot": "LOT-2026-001",
+                "window_start": "2026-02-30",
+                "window_end": "2026-03-01",
+            },
+            "invalid_date",
+        ),
         ({"lot": "LOT-2026-001", "include_harvest_f5": "true"}, "invalid_include_harvest_f5"),
         ({"lot": "LOT-2026-001", "include_harvest_f5": None}, "invalid_include_harvest_f5"),
         ({"lot": "LOT-2026-001", "max_rows": "5"}, "invalid_limit"),
@@ -1036,7 +1086,11 @@ def test_s1_tools_unavailable_source_returns_source_unavailable_without_demo_fal
     payloads = [
         call(server, "synapse_material_master", {"material_ids": "10012345"}),
         call(server, "synapse_order_status", {"order_number": "40001234"}),
-        call(server, "synapse_lot_trace", {"lot": "LOT-2026-001"}),
+        call(server, "synapse_lot_trace", {
+            "lot": "LOT-2026-001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        }),
         call(server, "synapse_product_360", {"material_id": "10012345"}),
     ]
     for payload in payloads:
@@ -1104,12 +1158,44 @@ def test_s1_tools_live_available_source_receives_canonical_arguments():
     trace = call(
         server,
         "synapse_lot_trace",
-        {"lot": "LOT-2026-001", "include_harvest_f5": True, "max_rows": 5},
+        {
+            "lot": "LOT-2026-001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "include_harvest_f5": True,
+            "max_rows": 5,
+        },
     )
     assert trace["demo"] is False
-    assert ("fetch_pt_lot_summary", {"lot": "LOT-2026-001", "max_rows": 5}) in source.calls
-    assert ("fetch_lot_accounting", {"lot": "LOT-2026-001", "max_rows": 5}) in source.calls
-    assert ("fetch_harvest_f5", {"lot": "LOT-2026-001", "max_rows": 5}) in source.calls
+    assert trace["window_start"] == "2026-01-01"
+    assert trace["window_end"] == "2026-02-01"
+    assert (
+        "fetch_pt_lot_summary",
+        {
+            "lot": "LOT-2026-001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "max_rows": 5,
+        },
+    ) in source.calls
+    assert (
+        "fetch_lot_accounting",
+        {
+            "lot": "LOT-2026-001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "max_rows": 5,
+        },
+    ) in source.calls
+    assert (
+        "fetch_harvest_f5",
+        {
+            "lot": "LOT-2026-001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+            "max_rows": 5,
+        },
+    ) in source.calls
 
     dossier = call(server, "synapse_product_360", {"material_id": "10012345"})
     assert dossier["demo"] is False
@@ -1143,7 +1229,11 @@ def test_s1_tools_source_failures_are_classified_without_leaking_text(
     payloads = [
         call(server, "synapse_material_master", {"material_ids": "10012345"}),
         call(server, "synapse_order_status", {"order_number": "40001234"}),
-        call(server, "synapse_lot_trace", {"lot": "LOT-2026-001"}),
+        call(server, "synapse_lot_trace", {
+            "lot": "LOT-2026-001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        }),
         call(server, "synapse_product_360", {"material_id": "10012345"}),
     ]
     for payload in payloads:

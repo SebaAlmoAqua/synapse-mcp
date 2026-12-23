@@ -29,11 +29,11 @@ from .inventory_labels import (
 )
 from .master_trace import (
     normalize_sap_material_id, pad_sap_material_id,
-    validate_material_ids, validate_lot_code,
+    validate_material_ids,
     validate_order_number as validate_order_number,
     validate_plant_code as validate_plant_code,
     validate_max_rows, validate_oh08_window, validate_order_status_request,
-    validate_pt_lot_summary_request,
+    validate_lot_trace_request, validate_pt_lot_summary_request,
 )
 from .catalog import (
     LIVE_ALIAS, validate_object_name, validate_pagination, validate_query_fragment,
@@ -755,33 +755,75 @@ class SynapseCatalog(CatalogSource):
             sql, params, request["max_rows"], PtLotSummaryRecord, (18, 19), (20,)
         )
 
-    def fetch_lot_accounting(self, *, lot: str, max_rows: int = 50
+    def fetch_lot_accounting(self, *, lot: str, window_start: str | None = None,
+                             window_end: str | None = None, max_rows: int = 50
                              ) -> tuple[tuple[LotAccountingRecord, ...], bool]:
         self._require_live()
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
         sql = """
             SELECT TOP (?) [Lote producción final], [Centro SAP], [PRODUCTO], [CodContable],
                 [Tipo_de Lote], [Minimo], [Maximo], [Fecha creación de Lote],
                 [Fecha de contabilización], [Fecha Etiquetado], [Kilos], [Cajas]
-            FROM [IND].[vContabilizacionLotes] WHERE [Lote producción final] = ?
+            FROM [IND].[vContabilizacionLotes]
+            WHERE [Lote producción final] = ?
+              AND [Fecha de contabilización] >= CAST(? AS date)
+              AND [Fecha de contabilización] < CAST(? AS date)
             ORDER BY [Fecha de contabilización] DESC
         """
-        return self._trace_page(sql, (validate_lot_code(lot),), max_rows, LotAccountingRecord, (10, 11))
+        params = (
+            request["lot"], request["window_start"], request["window_end"]
+        )
+        return self._trace_page(
+            sql, params, request["max_rows"], LotAccountingRecord, (10, 11)
+        )
 
-    def fetch_harvest_f5(self, *, lot: str, max_rows: int = 50
+    def fetch_harvest_f5(self, *, lot: str, window_start: str | None = None,
+                         window_end: str | None = None, max_rows: int = 50
                          ) -> tuple[tuple[HarvestF5Record, ...], bool]:
         self._require_live()
-        lot = validate_lot_code(lot)
-        sql = """
-            SELECT TOP (?) [Id], [LoteTrazable], [DescTipoLote], [NombrePlantaE], [NombreEsp],
-                [DescProd], [NombreCentroC], [JaulasLote], [NroF5], [FechaCosecha], [FechaIngPta],
-                [LotesOrig], [CertGgn], [CertAsc], [CertBap], [DescCalidad], [DescCalibre],
-                TRY_CONVERT(float, REPLACE([NroPiezas], ',', '.')),
-                TRY_CONVERT(float, REPLACE([Kilos], ',', '.')),
-                TRY_CONVERT(float, REPLACE([PorcRendimiento], ',', '.'))
-            FROM [IND].[AquainSAP_BASE_MM_CONSOLIDADO]
-            WHERE [LoteTrazable] = ? OR [LoteTrazableF5] = ? ORDER BY [Id] DESC
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
+        outer_columns = (
+            "[Id], [LoteTrazable], [DescTipoLote], [NombrePlantaE], [NombreEsp], "
+            "[DescProd], [NombreCentroC], [JaulasLote], [NroF5], [FechaCosecha], "
+            "[FechaIngPta], [LotesOrig], [CertGgn], [CertAsc], [CertBap], "
+            "[DescCalidad], [DescCalibre], [NroPiezas], [Kilos], [PorcRendimiento]"
+        )
+        columns = (
+            "[Id], [LoteTrazable], [DescTipoLote], [NombrePlantaE], [NombreEsp], "
+            "[DescProd], [NombreCentroC], [JaulasLote], [NroF5], [FechaCosecha], "
+            "[FechaIngPta], [LotesOrig], [CertGgn], [CertAsc], [CertBap], "
+            "[DescCalidad], [DescCalibre], "
+            "TRY_CONVERT(float, REPLACE([NroPiezas], ',', '.')) AS [NroPiezas], "
+            "TRY_CONVERT(float, REPLACE([Kilos], ',', '.')) AS [Kilos], "
+            "TRY_CONVERT(float, REPLACE([PorcRendimiento], ',', '.')) AS [PorcRendimiento]"
+        )
+        sql = f"""
+            SELECT TOP (?) {outer_columns} FROM (
+                SELECT {columns}
+                FROM [IND].[AquainSAP_BASE_MM_CONSOLIDADO]
+                WHERE [LoteTrazable] = ?
+                  AND [FechaCosecha] >= CAST(? AS date)
+                  AND [FechaCosecha] < CAST(? AS date)
+                UNION ALL
+                SELECT {columns}
+                FROM [IND].[AquainSAP_BASE_MM_CONSOLIDADO]
+                WHERE [LoteTrazableF5] = ?
+                  AND ([LoteTrazable] IS NULL OR [LoteTrazable] <> ?)
+                  AND [FechaCosecha] >= CAST(? AS date)
+                  AND [FechaCosecha] < CAST(? AS date)
+            ) AS bounded
+            ORDER BY [Id] DESC
         """
-        return self._trace_page(sql, (lot, lot), max_rows, HarvestF5Record, (17, 18, 19), (0,))
+        lot_code = request["lot"]
+        start, end = request["window_start"], request["window_end"]
+        params = (lot_code, start, end, lot_code, lot_code, start, end)
+        return self._trace_page(
+            sql, params, request["max_rows"], HarvestF5Record, (17, 18, 19), (0,)
+        )
 
     def fetch_mb51_summary(self, *, view_scope, window_start, window_end, material_id=None,
                            lot=None, plant=None, storage_location=None, movement_type=None,

@@ -322,9 +322,9 @@ TRACE_CALLS = [
     ("fetch_oh08_summary", dict(material_ids=("42",), **WINDOW)),
     ("fetch_order_status", dict(material_id="42")),
     ("fetch_plan_compliance", dict(material_id="42")),
-    ("fetch_pt_lot_summary", dict(lot="123")),
-    ("fetch_lot_accounting", dict(lot="123")),
-    ("fetch_harvest_f5", dict(lot="123")),
+    ("fetch_pt_lot_summary", dict(lot="123", **WINDOW)),
+    ("fetch_lot_accounting", dict(lot="123", **WINDOW)),
+    ("fetch_harvest_f5", dict(lot="123", **WINDOW)),
 ]
 
 
@@ -362,6 +362,34 @@ def test_trace_invalid_before_io(method, kwargs):
         getattr(catalog, method)(**kwargs)
 
 
+@pytest.mark.parametrize("method,kwargs", [
+    ("fetch_pt_lot_summary", dict(lot="123")),
+    ("fetch_pt_lot_summary", dict(lot="123", window_start="2026-01-01")),
+    ("fetch_pt_lot_summary", dict(lot="123", window_start="2026-02-01",
+                                   window_end="2026-01-01")),
+    ("fetch_pt_lot_summary", dict(lot="123", window_start="2026-01-01",
+                                   window_end="2026-07-01")),
+    ("fetch_lot_accounting", dict(lot="123")),
+    ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01")),
+    ("fetch_lot_accounting", dict(lot="123", window_start="2026-02-01",
+                                  window_end="2026-01-01")),
+    ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01",
+                                  window_end="2026-07-01")),
+    ("fetch_harvest_f5", dict(lot="123")),
+    ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01")),
+    ("fetch_harvest_f5", dict(lot="123", window_start="2026-02-01",
+                              window_end="2026-01-01")),
+    ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01",
+                              window_end="2026-07-01")),
+])
+def test_lot_window_invalid_codes_before_io(method, kwargs):
+    catalog, driver = source()
+    with pytest.raises(SynapseQueryError) as exc:
+        getattr(catalog, method)(**kwargs)
+    assert exc.value.code == "invalid_window"
+    assert not driver.calls
+
+
 def test_demo_and_live_share_request_validation_codes():
     from synapse_reader.demo import DemoCatalog
 
@@ -374,9 +402,18 @@ def test_demo_and_live_share_request_validation_codes():
         ("fetch_order_status", dict(plant="A060")),
         ("fetch_plan_compliance", {}),
         ("fetch_pt_lot_summary", dict(material_id="42")),
+        ("fetch_pt_lot_summary", dict(lot="123")),
         ("fetch_pt_lot_summary",
          dict(material_id="42", window_start="2026-01-01",
               window_end="2026-07-01")),
+        ("fetch_lot_accounting", dict(lot="123")),
+        ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01")),
+        ("fetch_lot_accounting", dict(lot="123", window_start="2026-01-01",
+                                      window_end="2026-07-01")),
+        ("fetch_harvest_f5", dict(lot="123")),
+        ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01")),
+        ("fetch_harvest_f5", dict(lot="123", window_start="2026-01-01",
+                                  window_end="2026-07-01")),
     ]
     for method, kwargs in cases:
         with pytest.raises(SynapseQueryError) as live_error:
@@ -421,10 +458,11 @@ def test_oh08_grouped_padded_and_bounded():
      ("42", PADDED), ("987", "42") + (None,) * 8 + (Decimal("1.25"), None, None, None, 1), "plan_kg"),
     ("fetch_pt_lot_summary", dict(material_id="42", **WINDOW), "vPT_Consolidado",
      (42, *WINDOW.values()), ("123", "42") + (None,) * 16 + (Decimal("1.25"), None, 1), "total_label_weight"),
-    ("fetch_lot_accounting", dict(lot="123"), "vContabilizacionLotes",
-     ("123",), ("123",) + (None,) * 9 + (Decimal("1.25"), None), "kilos"),
-    ("fetch_harvest_f5", dict(lot="123"), "AquainSAP_BASE_MM_CONSOLIDADO",
-     ("123", "123"), (1, "123") + (None,) * 15 + (Decimal("1.25"), None, None), "pieces"),
+    ("fetch_lot_accounting", dict(lot="123", **WINDOW), "vContabilizacionLotes",
+     ("123", *WINDOW.values()), ("123",) + (None,) * 9 + (Decimal("1.25"), None), "kilos"),
+    ("fetch_harvest_f5", dict(lot="123", **WINDOW), "AquainSAP_BASE_MM_CONSOLIDADO",
+     ("123", *WINDOW.values(), "123", "123", *WINDOW.values()),
+     (1, "123") + (None,) * 15 + (Decimal("1.25"), None, None), "pieces"),
 ])
 def test_trace_lookahead(count, method, kwargs, view, params, row, metric):
     conn = Connection([row] * count)
@@ -441,6 +479,41 @@ def test_trace_lookahead(count, method, kwargs, view, params, row, metric):
         assert records[0].actual is records[0].committed is records[0].assigned is None
     if metric in ("plan_kg", "total_label_weight"):
         assert "GROUP BY" in sql and "SUM(" in sql and "COUNT(*)" in sql
+
+
+def test_lot_accounting_sql_has_bounded_half_open_date_predicate():
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_lot_accounting(lot="123", **WINDOW)
+    sql, bound = conn.calls[-1]
+    normalized = " ".join(sql.split())
+    assert "TOP (?)" in normalized
+    assert "[Fecha de contabilización] >= CAST(? AS date)" in normalized
+    assert "[Fecha de contabilización] < CAST(? AS date)" in normalized
+    assert bound == (51, "123", *WINDOW.values())
+
+
+def test_harvest_f5_sql_eliminates_lot_or_scan_with_bounded_union_all():
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_harvest_f5(lot="123", **WINDOW)
+    sql, bound = conn.calls[-1]
+    normalized = " ".join(sql.split())
+    assert normalized.startswith("SELECT TOP (?) [Id],")
+    assert "SELECT TOP (?) *" not in normalized
+    assert "AS [NroPiezas]" in normalized
+    assert "AS [Kilos]" in normalized
+    assert "AS [PorcRendimiento]" in normalized
+    assert normalized.count("UNION ALL") == 1
+    assert "[LoteTrazable] = ? OR [LoteTrazableF5] = ?" not in normalized
+    assert "WHERE [LoteTrazable] = ? AND [FechaCosecha] >= CAST(? AS date)" in normalized
+    assert "[LoteTrazableF5] = ? AND ([LoteTrazable] IS NULL OR [LoteTrazable] <> ?)" in normalized
+    assert normalized.count("[FechaCosecha] >= CAST(? AS date)") == 2
+    assert normalized.count("[FechaCosecha] < CAST(? AS date)") == 2
+    assert normalized.endswith("ORDER BY [Id] DESC")
+    assert bound == (
+        51, "123", *WINDOW.values(), "123", "123", *WINDOW.values()
+    )
 
 
 @pytest.mark.parametrize("error,expected", [(Error(SECRET), CatalogUnavailable),
@@ -461,8 +534,8 @@ def test_trace_consistent_bound_identifiers():
     assert conn.calls[-1][1] == (51, "ORD-1", "CL01")
     conn = Connection([])
     catalog, _ = source(conn)
-    catalog.fetch_pt_lot_summary(lot="L9020260225")
-    assert conn.calls[-1][1] == (51, "L9020260225")
+    catalog.fetch_pt_lot_summary(lot="L9020260225", **WINDOW)
+    assert conn.calls[-1][1] == (51, "L9020260225", *WINDOW.values())
     with pytest.raises(SynapseQueryError):
         catalog.fetch_material_master(material_ids=("0000",))
 

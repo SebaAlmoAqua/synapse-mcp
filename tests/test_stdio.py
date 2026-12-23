@@ -114,7 +114,11 @@ LOT_TRACE = {
     "method": "tools/call",
     "params": {
         "name": "synapse_lot_trace",
-        "arguments": {"lot": "LOT-2026-001"},
+        "arguments": {
+            "lot": "LOT-2026-001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        },
     },
 }
 PRODUCT_360 = {
@@ -447,6 +451,7 @@ def test_stdio_demo_server_lists_and_calls_all_twenty_five_tools():
             t for t in tools if t["name"] == "synapse_lot_trace"
         )["inputSchema"]["properties"]
         assert lot_fields["include_harvest_f5"]["type"] == "boolean"
+        assert "window_start" in lot_fields and "window_end" in lot_fields
         for key, page in enumerate(("1", 1.0, None), 13):
             params = {**TABLES["params"], "arguments": {"page": page}}
             _send(process, {**TABLES, "id": key, "params": params})
@@ -510,6 +515,8 @@ def test_stdio_demo_server_lists_and_calls_all_twenty_five_tools():
         assert trace["status"] == "ok"
         assert trace["demo"] is True
         assert trace["lot"] == "LOT-2026-001"
+        assert trace["window_start"] == "2026-01-01"
+        assert trace["window_end"] == "2026-02-01"
         assert trace["findings"] == []
 
         _send(process, PRODUCT_360)

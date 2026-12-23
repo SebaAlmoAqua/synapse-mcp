@@ -116,7 +116,6 @@ from .master_trace import (
     DEFAULT_MATERIAL_WINDOW_DAYS,
     PRODUCT_360_MAX_DAYS,
     MAX_MATERIAL_WINDOW_DAYS,
-    MAX_ROWS_LIMIT,
     format_lot_trace_response,
     format_material_master_response,
     format_order_status_response,
@@ -124,9 +123,8 @@ from .master_trace import (
     normalize_sap_material_id,
     validate_date_window,
     validate_iso_date,
-    validate_lot_code,
+    validate_lot_trace_request,
     validate_material_ids,
-    validate_max_rows,
     validate_order_status_request,
     validate_strict_bool,
 )
@@ -143,7 +141,7 @@ INSTRUCTIONS = (
     "master vs OH08 drift checks, synapse_order_status for order status and "
     "plan compliance (requires order_number, material_id, or an explicit "
     "window of at most 90 days), synapse_lot_trace for bounded PT/accounting/"
-    "harvest F5 lot evidence, and synapse_product_360 for one material "
+    "harvest F5 lot evidence over a required date window of at most 180 days, and synapse_product_360 for one material "
     "cross-source dossier. Use synapse_mb51_movements for bounded MB51 "
     "movement summaries or details (explicit window of at most 90 days for "
     "summary or 31 days for detail plus at least one narrowing filter), "
@@ -734,47 +732,63 @@ def build_server(
     @server.tool(
         description=(
             "Trace one bounded lot across PT summary, lot accounting, and "
-            "harvest F5 certifications, reporting evidence gaps."
+            "harvest F5 certifications over a required date window of at most "
+            "180 days, reporting evidence gaps."
         ),
         annotations=ToolAnnotations(**TOOL_HINTS["synapse_lot_trace"]),
     )
     @_annotated_result
     def synapse_lot_trace(
         lot: _ToolString,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
         include_harvest_f5: _ToolBool = True,
         max_rows: _ToolInt = 50,
     ) -> dict:
         try:
-            lot_code = validate_lot_code(lot)
-            harvest_flag = validate_strict_bool(
-                include_harvest_f5, "include_harvest_f5"
+            filters = validate_lot_trace_request(
+                lot,
+                window_start,
+                window_end,
+                include_harvest_f5,
+                max_rows,
             )
-            limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
         except SynapseQueryError as exc:
             return {"error": exc.code, "detail": str(exc)}
         if not gate_open():
             return unavailable_payload()
         try:
             pt_records, pt_truncated = source.fetch_pt_lot_summary(
-                lot=lot_code, max_rows=limit
+                lot=filters["lot"],
+                window_start=filters["window_start"],
+                window_end=filters["window_end"],
+                max_rows=filters["max_rows"],
             )
             accounting_records, acc_truncated = source.fetch_lot_accounting(
-                lot=lot_code, max_rows=limit
+                lot=filters["lot"],
+                window_start=filters["window_start"],
+                window_end=filters["window_end"],
+                max_rows=filters["max_rows"],
             )
             harvest_records = ()
             f5_truncated = False
-            if harvest_flag:
+            if filters["include_harvest_f5"]:
                 harvest_records, f5_truncated = source.fetch_harvest_f5(
-                    lot=lot_code, max_rows=limit
+                    lot=filters["lot"],
+                    window_start=filters["window_start"],
+                    window_end=filters["window_end"],
+                    max_rows=filters["max_rows"],
                 )
         except Exception as exc:
             return failure_payload(exc)
         return format_lot_trace_response(
-            lot=lot_code,
+            lot=filters["lot"],
+            window_start=filters["window_start"],
+            window_end=filters["window_end"],
             pt_records=pt_records,
             accounting_records=accounting_records,
             harvest_records=harvest_records,
-            include_harvest_f5=harvest_flag,
+            include_harvest_f5=filters["include_harvest_f5"],
             pt_truncated=pt_truncated,
             accounting_truncated=acc_truncated,
             harvest_truncated=f5_truncated,

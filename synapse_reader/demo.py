@@ -53,7 +53,7 @@ from .inventory_labels import (
 from .master_trace import (
     MAX_ROWS_LIMIT,
     normalize_sap_material_id,
-    validate_lot_code,
+    validate_lot_trace_request,
     validate_material_ids,
     validate_max_rows,
     validate_oh08_window,
@@ -1205,28 +1205,54 @@ class DemoCatalog:
         return _bounded(matched, request["max_rows"])
 
     def fetch_lot_accounting(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[LotAccountingRecord, ...], bool]:
-        lot_code = validate_lot_code(lot)
-        limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
         matched = [
-            record for record in _ACCOUNTING_FIXTURES if record.lot == lot_code
+            record
+            for record in _ACCOUNTING_FIXTURES
+            if record.lot == request["lot"]
+            and _in_window(
+                request["window_start"],
+                request["window_end"],
+                record.posting_date,
+            )
         ]
         matched.sort(key=lambda item: (item.min_date or "", item.posting_date or ""))
-        return _bounded(matched, limit)
+        return _bounded(matched, request["max_rows"])
 
     def fetch_harvest_f5(
-        self, *, lot: str, max_rows: int = 50
+        self,
+        *,
+        lot: str,
+        window_start: str | None = None,
+        window_end: str | None = None,
+        max_rows: int = 50,
     ) -> tuple[tuple[HarvestF5Record, ...], bool]:
-        lot_code = validate_lot_code(lot)
-        limit = validate_max_rows(max_rows, limit=MAX_ROWS_LIMIT)
+        request = validate_lot_trace_request(
+            lot, window_start, window_end, max_rows=max_rows
+        )
         matched = [
-            record for record in _HARVEST_F5_FIXTURES if record.lot_traceable == lot_code
+            record
+            for record in _HARVEST_F5_FIXTURES
+            if record.lot_traceable == request["lot"]
+            and _in_window(
+                request["window_start"],
+                request["window_end"],
+                record.harvest_date,
+            )
         ]
         matched.sort(
             key=lambda item: (item.harvest_date or "", item.record_id or 0)
         )
-        return _bounded(matched, limit)
+        return _bounded(matched, request["max_rows"])
 
     def _mb51_detail_rows(
         self,
