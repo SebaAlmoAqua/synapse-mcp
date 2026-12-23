@@ -219,8 +219,35 @@ def test_validate_rim_stock_request_cost_guard_and_calmonth():
     assert _error_code(validate_rim_stock_request, "1001", None, None, None, 101) == "invalid_limit"
 
 
+def test_validate_label_window_requires_half_open_bounded_window():
+    from synapse_reader import inventory_labels
+
+    assert inventory_labels.MAX_LABELS_WINDOW_DAYS == 180
+    assert inventory_labels.validate_label_window(
+        "2026-01-01", "2026-06-30"
+    ) == ("2026-01-01", "2026-06-30")
+    assert _error_code(
+        inventory_labels.validate_label_window, None, None
+    ) == "invalid_window"
+    assert _error_code(
+        inventory_labels.validate_label_window, "2026-01-01", None
+    ) == "invalid_window"
+    assert _error_code(
+        inventory_labels.validate_label_window, None, "2026-02-01"
+    ) == "invalid_window"
+    assert _error_code(
+        inventory_labels.validate_label_window, "2026-02-01", "2026-01-01"
+    ) == "invalid_window"
+    assert _error_code(
+        inventory_labels.validate_label_window, "2026-01-01", "2026-07-01"
+    ) == "invalid_window"
+
+
 def test_validate_labels_request_cost_guard_and_filters():
-    filters = validate_labels_request("LBL-1", "LOT-1", "SAPLOT-1", "00010012345", "WO-1", "a060", 30)
+    filters = validate_labels_request(
+        "LBL-1", "LOT-1", "SAPLOT-1", "00010012345", "WO-1", "a060", 30,
+        "2026-01-01", "2026-02-01",
+    )
     assert filters == {
         "label_number": "LBL-1",
         "lot": "LOT-1",
@@ -229,11 +256,40 @@ def test_validate_labels_request_cost_guard_and_filters():
         "work_order": "WO-1",
         "plant": "A060",
         "max_rows": 30,
+        "window_start": "2026-01-01",
+        "window_end": "2026-02-01",
     }
-    assert validate_labels_request(None, None, None, None, "WO-2", None, 50)["work_order"] == "WO-2"
-    assert _error_code(validate_labels_request, None, None, None, None, None, None, 50) == "unbounded_query"
-    assert _error_code(validate_labels_request, "LBL--1", None, None, None, None, None, 50) == "invalid_label_number"
-    assert _error_code(validate_labels_request, None, None, None, None, "WO;1", None, 50) == "invalid_order_number"
+    assert validate_labels_request(
+        None, None, None, None, "WO-2", None, 50, "2026-01-01", "2026-02-01"
+    )["work_order"] == "WO-2"
+    assert _error_code(
+        validate_labels_request, None, None, None, None, None, None, 50
+    ) == "unbounded_query"
+    assert _error_code(
+        validate_labels_request,
+        None, None, None, None, None, None, 50, "2026-01-01", "2026-02-01",
+    ) == "unbounded_query"
+    assert _error_code(
+        validate_labels_request, "LBL-1", None, None, None, None, None, 50
+    ) == "invalid_window"
+    assert _error_code(
+        validate_labels_request,
+        "LBL-1", None, None, None, None, None, 50, "2026-01-01", None,
+    ) == "invalid_window"
+    assert _error_code(
+        validate_labels_request,
+        "LBL-1", None, None, None, None, None, 50, "2026-02-01", "2026-01-01",
+    ) == "invalid_window"
+    assert _error_code(
+        validate_labels_request,
+        "LBL-1", None, None, None, None, None, 50, "2026-01-01", "2026-07-01",
+    ) == "invalid_window"
+    assert _error_code(
+        validate_labels_request, "LBL--1", None, None, None, None, None, 50
+    ) == "invalid_label_number"
+    assert _error_code(
+        validate_labels_request, None, None, None, None, "WO;1", None, 50
+    ) == "invalid_order_number"
 
 
 # ---------------------------------------------------------------- formatters
@@ -781,23 +837,45 @@ def test_demo_pt_rim_and_labels_filters_and_truncation():
     assert len(limited_rim) == 1 and rim_flag is True
 
     labels, label_truncated = demo.fetch_emitted_labels(
-        label_number="LBL-2026-0001", max_rows=50
+        label_number="LBL-2026-0001", max_rows=50,
+        window_start="2026-01-01", window_end="2026-02-01",
     )
     assert label_truncated is False
     assert len(labels) == 1 and labels[0].label_number == "LBL-2026-0001"
-    by_lot, _ = demo.fetch_emitted_labels(lot="LOT-2026-001", max_rows=50)
+    by_lot, _ = demo.fetch_emitted_labels(
+        lot="LOT-2026-001", max_rows=50,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert by_lot and all(row.traceable_lot == "LOT-2026-001" for row in by_lot)
-    by_sap, _ = demo.fetch_emitted_labels(sap_lot="LOT-2026-002", max_rows=50)
+    by_sap, _ = demo.fetch_emitted_labels(
+        sap_lot="LOT-2026-002", max_rows=50,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert by_sap and all(row.sap_lot == "LOT-2026-002" for row in by_sap)
-    by_work, _ = demo.fetch_emitted_labels(work_order="40001234", max_rows=50)
+    by_work, _ = demo.fetch_emitted_labels(
+        work_order="40001234", max_rows=50,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert by_work and all(row.work_order == "40001234" for row in by_work)
-    by_plant, _ = demo.fetch_emitted_labels(material_id="10012345", plant="A060", max_rows=50)
+    by_plant, _ = demo.fetch_emitted_labels(
+        material_id="10012345", plant="A060", max_rows=50,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert by_plant and all(row.plant == "A060" for row in by_plant)
-    all_labels, _ = demo.fetch_emitted_labels(material_id="10012345", max_rows=50)
-    limited_labels, label_flag = demo.fetch_emitted_labels(material_id="10012345", max_rows=1)
+    all_labels, _ = demo.fetch_emitted_labels(
+        material_id="10012345", max_rows=50,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
+    limited_labels, label_flag = demo.fetch_emitted_labels(
+        material_id="10012345", max_rows=1,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert len(all_labels) > 1
     assert len(limited_labels) == 1 and label_flag is True
-    none_labels, _ = demo.fetch_emitted_labels(material_id="10000000", max_rows=50)
+    none_labels, _ = demo.fetch_emitted_labels(
+        material_id="10000000", max_rows=50,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert none_labels == ()
     assert _error_code(
         demo.fetch_mb51_detail,
@@ -806,6 +884,25 @@ def test_demo_pt_rim_and_labels_filters_and_truncation():
         window_end="2026-04-02",
         max_rows=50,
     ) in {"invalid_window"}
+
+
+def test_demo_emitted_labels_window_is_required_and_half_open():
+    demo = DemoCatalog()
+    end_excluded, _ = demo.fetch_emitted_labels(
+        material_id="10012345",
+        window_start="2026-01-03",
+        window_end="2026-01-08",
+    )
+    assert [row.label_number for row in end_excluded] == ["LBL-2026-0001"]
+    start_included, _ = demo.fetch_emitted_labels(
+        material_id="10012345",
+        window_start="2026-01-08",
+        window_end="2026-01-09",
+    )
+    assert [row.label_number for row in start_included] == ["LBL-2026-0003"]
+    assert _error_code(
+        demo.fetch_emitted_labels, material_id="10012345"
+    ) == "invalid_window"
 
 
 def test_pt_unknown_units_are_not_stock_in_known_units():

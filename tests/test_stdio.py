@@ -169,7 +169,11 @@ LABELS = {
     "method": "tools/call",
     "params": {
         "name": "synapse_labels_lookup",
-        "arguments": {"label_number": "LBL-2026-0001"},
+        "arguments": {
+            "label_number": "LBL-2026-0001",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        },
     },
 }
 CONTRACT = {
@@ -279,7 +283,11 @@ LABEL_ANOMALIES = {
     "method": "tools/call",
     "params": {
         "name": "synapse_label_anomalies",
-        "arguments": {"plant": "A060"},
+        "arguments": {
+            "plant": "A060",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        },
     },
 }
 DOWNTIME_PM = {

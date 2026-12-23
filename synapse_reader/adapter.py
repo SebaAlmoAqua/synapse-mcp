@@ -965,17 +965,24 @@ class SynapseCatalog(CatalogSource):
         return self._trace_page(sql, params, max_rows, RimStockRecord, (6, 7))
 
     def fetch_emitted_labels(self, *, label_number=None, lot=None, sap_lot=None,
-                             material_id=None, work_order=None, plant=None, max_rows=50
+                             material_id=None, work_order=None, plant=None, max_rows=50,
+                             window_start=None, window_end=None
                              ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
         self._require_live()
-        request = validate_labels_request(label_number, lot, sap_lot, material_id,
-                                          work_order, plant, max_rows)
+        request = validate_labels_request(
+            label_number, lot, sap_lot, material_id, work_order, plant,
+            max_rows, window_start, window_end,
+        )
         return self._label_page(request, max_rows)
 
     def fetch_label_anomalies(self, *, plant=None, material_id=None, lot=None, work_order=None,
-                              max_rows=50) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
+                              max_rows=50, window_start=None, window_end=None
+                              ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
         self._require_live()
-        request = validate_label_anomalies_request(plant, material_id, lot, work_order, max_rows)
+        request = validate_label_anomalies_request(
+            plant, material_id, lot, work_order, max_rows,
+            window_start, window_end,
+        )
         return self._label_page(request, max_rows, anomalies=True)
 
     def _label_page(self, request, max_rows, *, anomalies=False):
@@ -986,6 +993,13 @@ class SynapseCatalog(CatalogSource):
             ("[Orden Trabajo]", "work_order"),
             ("[Centro]", "plant"),
         ))
+        filters = [where] if where else []
+        params = list(params)
+        _add_dates(
+            filters, params, "[Fe.fabricación]",
+            request["window_start"], request["window_end"],
+        )
+        where = " AND ".join(filters)
         order = "[N° Etiqueta] ASC"
         if anomalies:
             restrictions = " OR ".join(

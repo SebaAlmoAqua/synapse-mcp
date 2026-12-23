@@ -149,11 +149,13 @@ INSTRUCTIONS = (
     "lot, plant, or storage_location), synapse_rim_stock for RIM stock with "
     "fail-closed mixed-UOM aggregation (requires material_ids or plant), and "
     "synapse_labels_lookup for emitted-label evidence (requires label_number, "
-    "lot, sap_lot, material_id, or work_order). Use synapse_freshness_check "
+    "lot, sap_lot, material_id, or work_order plus an explicit half-open "
+    "manufacture-date window of at most 180 days). Use synapse_freshness_check "
     "for dataset marker freshness states, synapse_stock_anomalies for bounded "
     "PT stock anomaly codes (requires plant or material_id), "
     "synapse_label_anomalies for bounded emitted-label anomaly codes (requires "
-    "plant, material_id, lot, or work_order), and synapse_downtime_pm for "
+    "plant, material_id, lot, or work_order plus an explicit half-open "
+    "manufacture-date window of at most 180 days), and synapse_downtime_pm for "
     "bounded Shoplogix and SAP PM downtime diagnostics (requires an explicit "
     "date window of at most 31 days; user-identity and address fields are "
     "never selected or returned). Use synapse_contract_analyze for local "
@@ -1020,7 +1022,8 @@ def build_server(
     @server.tool(
         description=(
             "Look up bounded emitted-label evidence; requires at least one of "
-            "label_number, lot, sap_lot, material_id, or work_order."
+            "label_number, lot, sap_lot, material_id, or work_order, and an "
+            "explicit half-open manufacture-date window of at most 180 days."
         ),
         annotations=ToolAnnotations(**TOOL_HINTS["synapse_labels_lookup"]),
     )
@@ -1033,6 +1036,8 @@ def build_server(
         work_order: _OptionalString = None,
         plant: _OptionalString = None,
         max_rows: _ToolInt = 50,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
     ) -> dict:
         try:
             filters = validate_labels_request(
@@ -1043,6 +1048,8 @@ def build_server(
                 work_order,
                 plant,
                 max_rows,
+                window_start,
+                window_end,
             )
         except SynapseQueryError as exc:
             return {"error": exc.code, "detail": str(exc)}
@@ -1057,6 +1064,8 @@ def build_server(
             records=records,
             truncated=truncated,
             demo=bool(source.is_demo),
+            window_start=filters["window_start"],
+            window_end=filters["window_end"],
         )
 
     @server.tool(
@@ -1146,7 +1155,8 @@ def build_server(
             "Classify bounded emitted-label anomaly rows (restrictions, "
             "missing or invalid weight, status, shipping) and summarize by "
             "anomaly code and material; requires plant, material_id, lot, or "
-            "work_order."
+            "work_order, and an explicit half-open manufacture-date window of "
+            "at most 180 days."
         ),
         annotations=ToolAnnotations(**TOOL_HINTS["synapse_label_anomalies"]),
     )
@@ -1157,10 +1167,13 @@ def build_server(
         lot: _OptionalString = None,
         work_order: _OptionalString = None,
         max_rows: _ToolInt = 50,
+        window_start: _OptionalString = None,
+        window_end: _OptionalString = None,
     ) -> dict:
         try:
             filters = validate_label_anomalies_request(
-                plant, material_id, lot, work_order, max_rows
+                plant, material_id, lot, work_order, max_rows,
+                window_start, window_end,
             )
         except SynapseQueryError as exc:
             return {"error": exc.code, "detail": str(exc)}
@@ -1175,6 +1188,8 @@ def build_server(
             records=records,
             truncated=truncated,
             demo=bool(source.is_demo),
+            window_start=filters["window_start"],
+            window_end=filters["window_end"],
         )
 
     @server.tool(

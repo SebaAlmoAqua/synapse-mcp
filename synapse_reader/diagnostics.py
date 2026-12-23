@@ -29,6 +29,7 @@ from .inventory_labels import (
     _nonblank_text,
     _sum_attr,
     _uom_key,
+    validate_label_window,
 )
 from .master_trace import (
     NO_MATCHING_EVIDENCE_WARNING,
@@ -265,6 +266,8 @@ def validate_label_anomalies_request(
     lot: object = None,
     work_order: object = None,
     max_rows: object = 50,
+    window_start: object = None,
+    window_end: object = None,
 ) -> dict[str, Any]:
     """Validate emitted-label anomaly filters and enforce the cost guard."""
     plant_code = validate_plant_code(plant)
@@ -281,12 +284,15 @@ def validate_label_anomalies_request(
             "unbounded_query",
             "Provide at least one label anomaly filter: plant, material_id, lot, or work_order",
         )
+    start, end = validate_label_window(window_start, window_end)
     return {
         "plant": plant_code,
         "material_id": material_code,
         "lot": lot_code,
         "work_order": work_code,
         "max_rows": rows,
+        "window_start": start,
+        "window_end": end,
     }
 
 
@@ -578,6 +584,8 @@ def format_label_anomalies_response(
     filters: dict,
     truncated: bool,
     demo: bool,
+    window_start: str | None = None,
+    window_end: str | None = None,
 ) -> dict[str, Any]:
     """Shape an emitted-label anomaly response."""
     anomaly_records: list[dict[str, Any]] = []
@@ -601,6 +609,8 @@ def format_label_anomalies_response(
     return {
         "status": status,
         "demo": bool(demo),
+        "window_start": window_start,
+        "window_end": window_end,
         "filters": dict(filters),
         "truncated": bool(truncated),
         "total_anomalies": len(anomaly_records),

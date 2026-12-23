@@ -550,6 +550,7 @@ MB51 = dict(view_scope="all", **WINDOW)
     ("fetch_rim_stock", dict(storage_location="A1")),
     ("fetch_emitted_labels", dict(plant="CL01")),
 ])
+
 def test_inventory_gate_and_required_filters(method, kwargs):
     disabled, driver = source(env={})
     with pytest.raises(SourceUnavailable):
@@ -571,6 +572,12 @@ def test_inventory_gate_and_required_filters(method, kwargs):
     ("fetch_rim_stock", dict(material_ids=("42",) * 37)),
     ("fetch_emitted_labels", dict(label_number="x';--")),
     ("fetch_emitted_labels", dict(lot="L1", max_rows=0)),
+    ("fetch_emitted_labels", dict(label_number="LBL-1")),
+    ("fetch_emitted_labels", dict(label_number="LBL-1", window_start="2026-01-01")),
+    ("fetch_emitted_labels", dict(label_number="LBL-1", **dict(
+        window_start="2026-02-01", window_end="2026-01-01"))),
+    ("fetch_emitted_labels", dict(label_number="LBL-1", **dict(
+        window_start="2026-01-01", window_end="2026-07-01"))),
 ])
 def test_inventory_invalid_before_io(method, kwargs):
     catalog, driver = source()
@@ -627,7 +634,8 @@ def test_mb51_rejects_unsupported_scope_filters(scope, extra):
     ("fetch_rim_stock", dict(material_ids=("00042", "7")), "[BW].[vInformeStockRIM_OH13]",
      (42, 7), ("CL01", "202601", "A1", PADDED, None, "KG", Decimal("1.25"), float("nan")),
      "free_stock"),
-    ("fetch_emitted_labels", {}, "[IND].[vZPR_CONSULTA_ETIQ_N]", ("42", PADDED),
+    ("fetch_emitted_labels", WINDOW, "[IND].[vZPR_CONSULTA_ETIQ_N]",
+     ("42", PADDED, "2026-01-01", "2026-02-01"),
      (None,) * 7 + ("1,25",) + (None,) * 8 + (" A ", "", None, "B", " ") +
      (None,) * 7 + ("X", "0", "No", "n", "false", "Restringido", "NO HABILITADO", "-", "1", None),
      "net_weight_kg"),
@@ -649,6 +657,10 @@ def test_inventory_pages(count, method, kwargs, view, params, row, metric):
         assert record.restrictions == ("A", "B")
         assert record.eligible_markets == ("Chile", "Reino Unido")
         assert "TRY_CONVERT(float, REPLACE(" in sql
+        assert (
+            "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+            in sql
+        )
     elif metric == "total_stock":
         assert "MAX(x.[Fecha_Snapshot])" in sql
         assert record.snapshot_date == "2026-01-01T00:00:00"
@@ -672,10 +684,31 @@ def test_explicit_stock_periods():
         assert "MAX(" not in sql and period in bound
 
 
+def test_label_pages_require_and_bound_manufacture_date_window():
+    conn = Connection([])
+    catalog, _ = source(conn)
+    catalog.fetch_emitted_labels(label_number="L1", **WINDOW)
+    sql, params = conn.calls[-1]
+    assert (
+        "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+        in sql
+    )
+    assert params == (51, "L1", "2026-01-01", "2026-02-01")
+    anomaly_conn = Connection([])
+    anomaly_catalog, _ = source(anomaly_conn)
+    anomaly_catalog.fetch_label_anomalies(plant="CL01", **WINDOW)
+    sql, params = anomaly_conn.calls[-1]
+    assert (
+        "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+        in sql
+    )
+    assert params == (51, "CL01", "2026-01-01", "2026-02-01")
+
+
 def test_market_flags_require_affirmative_evidence():
     flags = (" Sí ", "PENDIENTE", "EN REVISION", "0", "NO", "", None, "?", "APTA", "2")
     catalog, _ = source(Connection([(None,) * 28 + flags]))
-    rows, _ = catalog.fetch_emitted_labels(lot="L1")
+    rows, _ = catalog.fetch_emitted_labels(lot="L1", **WINDOW)
     assert rows[0].eligible_markets == ("Chile", "Reino Unido")
 
 
@@ -743,6 +776,7 @@ def test_operational_window_required(method, start, end):
     ("fetch_dataset_freshness", {"datasets": ("vmb51", "arbitrary")}),
     ("fetch_pt_stock_anomalies", {}),
     ("fetch_label_anomalies", {}),
+    ("fetch_label_anomalies", dict(plant="CL01")),
     *(("fetch_pt_stock_anomalies", dict(plant="CL01", expiring_within_days=d))
       for d in (True, -1, 366, 1.5)),
 ])
@@ -773,8 +807,10 @@ def test_freshness_shared_cursor_and_null_markers():
      (None,) * 20 + (-1,) + (None,) * 8, ("42", PADDED, "2026-01-01", 30),
      "[Stock_Bloqueado] DESC, [Stock_Inspección] DESC, [Fecha_Caducidad] ASC, "
      "[Material] ASC, [Número_de_lote] ASC, [Centro] ASC, [Almacén] ASC"),
-    ("fetch_label_anomalies", dict(plant="CL01"), (None,) * 16 + ("R",) + (None,) * 21,
-     ("CL01",), "[Fe.fabricación] DESC, [N° Etiqueta] DESC, [Código SAP material] ASC, [Centro] ASC"),
+    ("fetch_label_anomalies", dict(plant="CL01", **WINDOW),
+     (None,) * 16 + ("R",) + (None,) * 21,
+     ("CL01", "2026-01-01", "2026-02-01"),
+     "[Fe.fabricación] DESC, [N° Etiqueta] DESC, [Código SAP material] ASC, [Centro] ASC"),
     ("fetch_shoplogix_downtime", dict(WINDOW, plant="CL", area="Line", machine="A%"),
      ("CL", "Line", "A", "cat", "reason", 3.5, 2, None, None),
      (*WINDOW.values(), "CL", "Line", "A%"), "SUM([api_duration]) DESC, SUM([api_occurences]) DESC, "
@@ -805,6 +841,10 @@ def test_diagnostic_pages(count, method, args, row, bound, ordering):
         assert "DATEADD(day, ?, [Fecha_Snapshot])" in sql
     elif method == "fetch_label_anomalies":
         assert record.restrictions == ("R",)
+        assert (
+            "[Fe.fabricación] >= CAST(? AS date) AND [Fe.fabricación] < CAST(? AS date)"
+            in sql
+        )
         assert sql.count("NOT IN") == 1 and "'emitida'" in sql
         for token in ("pend", "err", "rechaz", "bloq", "hold", "fail"):
             assert f"CHARINDEX('{token}', LOWER(LTRIM(RTRIM(ISNULL([Status de envío], ''))))) > 0" in sql

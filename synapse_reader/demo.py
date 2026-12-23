@@ -1538,9 +1538,13 @@ class DemoCatalog:
         work_order: str | None = None,
         plant: str | None = None,
         max_rows: int = 50,
+        window_start: str | None = None,
+        window_end: str | None = None,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
-        request = validate_labels_request(label_number, lot, sap_lot, material_id,
-                                          work_order, plant, max_rows)
+        request = validate_labels_request(
+            label_number, lot, sap_lot, material_id, work_order, plant,
+            max_rows, window_start, window_end,
+        )
         label_code = request["label_number"]
         lot_code = request["lot"]
         sap_code = request["sap_lot"]
@@ -1560,6 +1564,10 @@ class DemoCatalog:
             )
             and (work_code is None or record.work_order == work_code)
             and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and _in_window(
+                request["window_start"], request["window_end"],
+                record.manufacture_date,
+            )
         ]
         matched.sort(key=lambda item: item.label_number or "")
         return _bounded(matched, limit)
@@ -1622,9 +1630,12 @@ class DemoCatalog:
         lot: str | None = None,
         work_order: str | None = None,
         max_rows: int = 50,
+        window_start: str | None = None,
+        window_end: str | None = None,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]:
         request = validate_label_anomalies_request(
-            plant, material_id, lot, work_order, max_rows
+            plant, material_id, lot, work_order, max_rows,
+            window_start, window_end,
         )
         plant_code = request["plant"]
         material_code = request["material_id"]
@@ -1641,6 +1652,10 @@ class DemoCatalog:
             )
             and (work_code is None or record.work_order == work_code)
             and (plant_code is None or (record.plant or "").upper() == plant_code)
+            and _in_window(
+                request["window_start"], request["window_end"],
+                record.manufacture_date,
+            )
             and classify_label_anomaly_codes(record)
         ]
         # Stable sorts apply the least significant SQL ordering keys first.

@@ -1545,9 +1545,12 @@ def test_labels_lookup_tool_demo_validation_and_unavailable_gate():
     server = build_server(DemoCatalog())
     payload = call(server, "synapse_labels_lookup", {
         "label_number": "LBL-2026-0001", "plant": "A060",
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
     })
     assert payload["status"] == "ok"
     assert payload["demo"] is True
+    assert payload["window_start"] == "2026-01-01"
+    assert payload["window_end"] == "2026-02-01"
     assert payload["total_labels"] == 1
     assert payload["total_net_weight_kg"] == 10.0
     assert payload["certifications_present"] == {"global_gap": 1, "asc": 1, "bap": 1}
@@ -1557,6 +1560,7 @@ def test_labels_lookup_tool_demo_validation_and_unavailable_gate():
     by_work = call(server, "synapse_labels_lookup", {
         "work_order": "40005678", "lot": "LOT-2026-002",
         "sap_lot": "LOT-2026-002", "material_id": "10099999", "max_rows": 5,
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
     })
     assert by_work["status"] == "ok"
     assert by_work["total_net_weight_kg"] == 5.0
@@ -1564,6 +1568,12 @@ def test_labels_lookup_tool_demo_validation_and_unavailable_gate():
     cases = [
         ({}, "unbounded_query"),
         ({"plant": "A060"}, "unbounded_query"),
+        ({"label_number": "LBL-1"}, "invalid_window"),
+        ({"label_number": "LBL-1", "window_start": "2026-01-01"}, "invalid_window"),
+        ({"label_number": "LBL-1", "window_start": "2026-02-01",
+          "window_end": "2026-01-01"}, "invalid_window"),
+        ({"label_number": "LBL-1", "window_start": "2026-01-01",
+          "window_end": "2026-07-01"}, "invalid_window"),
         ({"label_number": "LBL--1"}, "invalid_label_number"),
         ({"label_number": "LBL..1"}, "invalid_label_number"),
         ({"work_order": "WO;1"}, "invalid_order_number"),
@@ -1577,9 +1587,15 @@ def test_labels_lookup_tool_demo_validation_and_unavailable_gate():
         result = call(forbidden, "synapse_labels_lookup", arguments)
         assert result == {"error": expected_code, "detail": result["detail"]}
 
+    missing_window = call_result(
+        forbidden, "synapse_labels_lookup", {"label_number": "LBL-1"}
+    )
+    assert missing_window.is_error is True
+
     unavailable = call(
         build_server(_UnavailableSource(), environ={}), "synapse_labels_lookup",
-        {"label_number": "LBL-1"},
+        {"label_number": "LBL-1", "window_start": "2026-01-01",
+         "window_end": "2026-02-01"},
     )
     assert unavailable["status"] == "source_unavailable"
     assert unavailable["error"] == "source_unavailable"
@@ -1711,8 +1727,11 @@ def test_s2_tools_live_available_source_receives_canonical_arguments():
     labels = call(server, "synapse_labels_lookup", {
         "label_number": "LBL-1", "material_id": "00010012345",
         "work_order": "WO-1", "plant": "a060", "max_rows": 25,
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
     })
     assert labels["demo"] is False
+    assert labels["window_start"] == "2026-01-01"
+    assert labels["window_end"] == "2026-02-01"
     assert (
         "fetch_emitted_labels",
         {
@@ -1723,6 +1742,8 @@ def test_s2_tools_live_available_source_receives_canonical_arguments():
             "work_order": "WO-1",
             "plant": "A060",
             "max_rows": 25,
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
         },
     ) in source.calls
 
@@ -1747,7 +1768,10 @@ def test_s2_tools_source_failures_are_classified_without_leaking_text(
         }),
         call(server, "synapse_pt_stock", {"material_id": "10012345"}),
         call(server, "synapse_rim_stock", {"plant": "A060"}),
-        call(server, "synapse_labels_lookup", {"label_number": "LBL-1"}),
+        call(server, "synapse_labels_lookup", {
+            "label_number": "LBL-1", "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        }),
     ]
     for payload in payloads:
         assert payload["error"] == expected_error
@@ -1977,21 +2001,36 @@ def test_label_anomalies_tool_demo_and_validation():
     payload = call(
         server,
         "synapse_label_anomalies",
-        {"plant": "a060"},
+        {
+            "plant": "a060",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        },
     )
     assert payload["status"] == "ok"
     assert payload["demo"] is True
+    assert payload["window_start"] == "2026-01-01"
+    assert payload["window_end"] == "2026-02-01"
     assert payload["filters"]["plant"] == "A060"
     assert payload["records"]
     assert payload["summary_by_anomaly_code"]
     assert payload["summary_by_material"]
 
-    by_lot = call(server, "synapse_label_anomalies", {"lot": "LOT-2026-0003"})
+    by_lot = call(server, "synapse_label_anomalies", {
+        "lot": "LOT-2026-0003",
+        "window_start": "2026-01-01", "window_end": "2026-02-01",
+    })
     assert by_lot["status"] == "no_matching_evidence"
 
     forbidden = build_server(_TraceForbiddenSource())
     cases = [
         ({}, "unbounded_query"),
+        ({"plant": "A060"}, "invalid_window"),
+        ({"plant": "A060", "window_start": "2026-01-01"}, "invalid_window"),
+        ({"plant": "A060", "window_start": "2026-02-01",
+          "window_end": "2026-01-01"}, "invalid_window"),
+        ({"plant": "A060", "window_start": "2026-01-01",
+          "window_end": "2026-07-01"}, "invalid_window"),
         ({"plant": "A060", "lot": "--"}, "invalid_lot"),
         ({"plant": "A060", "work_order": "WO;1"}, "invalid_order_number"),
         ({"plant": "A060", "material_id": "0000"}, "invalid_material_id"),
@@ -2002,10 +2041,19 @@ def test_label_anomalies_tool_demo_and_validation():
         result = call(forbidden, "synapse_label_anomalies", arguments)
         assert result == {"error": expected_code, "detail": result["detail"]}
 
+    missing_window = call_result(
+        forbidden, "synapse_label_anomalies", {"plant": "A060"}
+    )
+    assert missing_window.is_error is True
+
     unavailable = call(
         build_server(_UnavailableSource(), environ={}),
         "synapse_label_anomalies",
-        {"plant": "A060"},
+        {
+            "plant": "A060",
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        },
     )
     assert unavailable["status"] == "source_unavailable"
     assert unavailable["demo"] is False
@@ -2192,9 +2240,13 @@ def test_s3_live_available_source_receives_canonical_arguments():
             "lot": "LOT-1",
             "work_order": "40001234",
             "max_rows": 15,
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
         },
     )
     assert labels["demo"] is False
+    assert labels["window_start"] == "2026-01-01"
+    assert labels["window_end"] == "2026-02-01"
     assert (
         "fetch_label_anomalies",
         {
@@ -2203,6 +2255,8 @@ def test_s3_live_available_source_receives_canonical_arguments():
             "lot": "LOT-1",
             "work_order": "40001234",
             "max_rows": 15,
+            "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
         },
     ) in source.calls
 
@@ -2271,7 +2325,10 @@ def test_s3_tools_source_failures_are_classified_without_leaking_text(
     payloads = [
         call(server, "synapse_freshness_check", {}),
         call(server, "synapse_stock_anomalies", {"plant": "A060"}),
-        call(server, "synapse_label_anomalies", {"plant": "A060"}),
+        call(server, "synapse_label_anomalies", {
+            "plant": "A060", "window_start": "2026-01-01",
+            "window_end": "2026-02-01",
+        }),
         call(
             server,
             "synapse_downtime_pm",

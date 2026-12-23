@@ -134,7 +134,8 @@ def test_validate_stock_anomalies_request_cost_guard_and_canonical_fields():
 
 def test_validate_label_anomalies_request_cost_guard_and_canonical_fields():
     result = validate_label_anomalies_request(
-        "a060", "00010012345", "LOT-1", "40001234", 25
+        "a060", "00010012345", "LOT-1", "40001234", 25,
+        "2026-01-01", "2026-02-01",
     )
     assert result == {
         "plant": "A060",
@@ -142,6 +143,8 @@ def test_validate_label_anomalies_request_cost_guard_and_canonical_fields():
         "lot": "LOT-1",
         "work_order": "40001234",
         "max_rows": 25,
+        "window_start": "2026-01-01",
+        "window_end": "2026-02-01",
     }
     assert _error_code(
         lambda: validate_label_anomalies_request(None, None, None, None, 50)
@@ -155,6 +158,29 @@ def test_validate_label_anomalies_request_cost_guard_and_canonical_fields():
     assert _error_code(
         lambda: validate_label_anomalies_request("A060", None, None, "WO;1", 50)
     ) == "invalid_order_number"
+    assert _error_code(
+        lambda: validate_label_anomalies_request("A060", None, None, None, 50)
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            "A060", None, None, None, 50, "2026-01-01", None
+        )
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            "A060", None, None, None, 50, "2026-02-01", "2026-01-01"
+        )
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            "A060", None, None, None, 50, "2026-01-01", "2026-07-01"
+        )
+    ) == "invalid_window"
+    assert _error_code(
+        lambda: validate_label_anomalies_request(
+            None, None, None, None, 50, "2026-01-01", "2026-02-01"
+        )
+    ) == "unbounded_query"
 
 
 def test_validate_downtime_pm_request_explicit_window_and_filters():
@@ -749,12 +775,26 @@ def test_demo_diagnostic_methods_honor_filters_and_truncation():
     assert exc.value.code == "unbounded_query"
 
     label_rows, label_truncated = catalog.fetch_label_anomalies(
-        plant="a060", max_rows=10
+        plant="a060", max_rows=10,
+        window_start="2026-01-01", window_end="2026-02-01",
     )
     assert label_rows and label_truncated is False
     with pytest.raises(SynapseQueryError) as exc:
         catalog.fetch_label_anomalies()
     assert exc.value.code == "unbounded_query"
+    with pytest.raises(SynapseQueryError) as exc:
+        catalog.fetch_label_anomalies(plant="a060")
+    assert exc.value.code == "invalid_window"
+    boundary, _ = catalog.fetch_label_anomalies(
+        plant="A061", max_rows=10,
+        window_start="2026-01-08", window_end="2026-01-09",
+    )
+    assert [row.manufacture_date for row in boundary] == ["2026-01-08"]
+    end_excluded, _ = catalog.fetch_label_anomalies(
+        plant="A061", max_rows=10,
+        window_start="2026-01-01", window_end="2026-01-08",
+    )
+    assert end_excluded == ()
 
     downtime, downtime_truncated = catalog.fetch_shoplogix_downtime(
         window_start="2026-01-01",
@@ -845,7 +885,10 @@ def test_demo_labels_filter_then_order_before_cap(monkeypatch):
         row("2026-01-12", "4", "SHIPPED"), row("2026-01-11", "1"),
         row("2026-01-11", "2"), row("2026-01-10", "3"),
     ))
-    (first,), more = DemoCatalog().fetch_label_anomalies(plant="A060", max_rows=1)
+    (first,), more = DemoCatalog().fetch_label_anomalies(
+        plant="A060", max_rows=1,
+        window_start="2026-01-01", window_end="2026-02-01",
+    )
     assert first.label_number == "2" and more
 
 

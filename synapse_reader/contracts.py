@@ -756,6 +756,8 @@ class CatalogSource(Protocol):
         work_order: str | None = None,
         plant: str | None = None,
         max_rows: int = 50,
+        window_start: str,
+        window_end: str,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]: ...
 
     def operational_logs_available(self) -> bool: ...
@@ -782,6 +784,8 @@ class CatalogSource(Protocol):
         lot: str | None = None,
         work_order: str | None = None,
         max_rows: int = 50,
+        window_start: str,
+        window_end: str,
     ) -> tuple[tuple[EmittedLabelRecord, ...], bool]: ...
 
     def fetch_shoplogix_downtime(
