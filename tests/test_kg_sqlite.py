@@ -588,3 +588,97 @@ def test_reader_rejects_v11_snapshot_missing_field_tables(tmp_path):
             if opened is not None:
                 opened[0].execute("SELECT 1 FROM kg_nodes").fetchall()
     assert str(exc.value) == UNREADABLE
+
+
+class _FakeCursor:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakeConnection:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def execute(self, statement):
+        assert statement == "PRAGMA quick_check"
+        return _FakeCursor(self._rows)
+
+
+def test_quick_check_database_accepts_ok_result(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "ok.sqlite")) as con:
+        assert store._quick_check_database(con) == [("ok",)]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [("*** in database main ***",)],
+        [("ok",), ("corrupt detail",)],
+        [],
+    ],
+)
+def test_quick_check_database_rejects_non_ok_with_redacted_error(rows):
+    with pytest.raises(GraphStoreError) as exc:
+        store._quick_check_database(_FakeConnection(rows))
+    assert exc.value.code == "source_error"
+    assert str(exc.value) == UNWRITABLE
+    assert "corrupt" not in str(exc.value)
+
+
+def test_write_quick_check_failure_cleans_temp_files(tmp_path, monkeypatch):
+    out = tmp_path / "graph"
+    nodes, edges, meta = sample_graph()
+
+    def corrupt(_db):
+        raise GraphStoreError("source_error", UNWRITABLE)
+
+    monkeypatch.setattr(store, "_quick_check_database", corrupt)
+    with pytest.raises(GraphStoreError) as exc:
+        store.write_graph_snapshot(out, nodes, edges, meta)
+    assert exc.value.code == "source_error"
+    assert str(exc.value) == UNWRITABLE
+    assert list(out.iterdir()) == []
+
+
+def test_write_retries_transient_os_replace_permission_errors(tmp_path, monkeypatch):
+    out = tmp_path / "graph"
+    nodes, edges, meta = sample_graph()
+    real_replace = os.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise PermissionError("sharing violation")
+        return real_replace(src, dst)
+
+    sleeps = []
+    monkeypatch.setattr(store.os, "replace", flaky_replace)
+    monkeypatch.setattr(store.time, "sleep", sleeps.append)
+    sqlite_path, manifest_path = store.write_graph_snapshot(out, nodes, edges, meta)
+    assert attempts["count"] == 4
+    assert len(sleeps) == 2
+    assert sqlite_path.exists()
+    assert manifest_path.exists()
+    assert sorted(p.name for p in out.iterdir()) == sorted(
+        ["current.json", sqlite_path.name]
+    )
+
+
+def test_write_cleans_temp_files_when_replace_keeps_failing(tmp_path, monkeypatch):
+    out = tmp_path / "graph"
+    nodes, edges, meta = sample_graph()
+
+    def locked(src, dst):
+        raise PermissionError("sharing violation")
+
+    monkeypatch.setattr(store.os, "replace", locked)
+    monkeypatch.setattr(store.time, "sleep", lambda _: None)
+    with pytest.raises(GraphStoreError) as exc:
+        store.write_graph_snapshot(out, nodes, edges, meta)
+    assert str(exc.value) == UNWRITABLE
+    assert "sharing" not in str(exc.value)
+    assert list(out.iterdir()) == []

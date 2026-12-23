@@ -11,7 +11,7 @@ import pytest
 from synapse_reader import kg_model as model
 from synapse_reader import kg_query
 from synapse_reader import kg_sqlite
-from synapse_reader.contracts import ALLOWED_SCHEMAS, GraphValidationError
+from synapse_reader.contracts import ALLOWED_SCHEMAS, GraphStoreError, GraphValidationError
 
 
 def _nodes_and_edges():
@@ -760,3 +760,34 @@ def test_legacy_v10_snapshot_status_search_and_no_field_matches(tmp_path):
         missing_field = kg_query.graph_search(configured, "fecha proceso lote")
         assert missing_field["status"] == "no_matching_evidence"
         assert missing_field["items"] == []
+
+
+def test_search_fails_closed_when_node_fts_table_is_not_fts(tmp_path):
+    _, sqlite_path, _, _, _ = _write_field_snapshot(tmp_path, "broken-node-fts")
+    with closing(sqlite3.connect(sqlite_path)) as con, con:
+        con.execute("DROP TABLE kg_nodes_fts")
+        con.execute(
+            "CREATE TABLE kg_nodes_fts (node_id TEXT, kind TEXT, name TEXT, "
+            "schema_name TEXT, summary TEXT)"
+        )
+    with pytest.raises(GraphStoreError) as exc:
+        kg_query.graph_search(sqlite_path, "Target")
+    assert exc.value.code == "source_error"
+    assert str(exc.value) == "Knowledge graph store is unreadable"
+    assert "MATCH" not in str(exc.value)
+    assert "no such" not in str(exc.value)
+
+
+def test_search_fails_closed_when_field_fts_table_is_not_fts(tmp_path):
+    _, sqlite_path, _, _, _ = _write_field_snapshot(tmp_path, "broken-field-fts")
+    with closing(sqlite3.connect(sqlite_path)) as con, con:
+        con.execute("DROP TABLE kg_object_fields_fts")
+        con.execute(
+            "CREATE TABLE kg_object_fields_fts (node_id TEXT, field_name TEXT, "
+            "field_source TEXT, search_text TEXT)"
+        )
+    with pytest.raises(GraphStoreError) as exc:
+        kg_query.graph_search(sqlite_path, "fecha proceso lote")
+    assert exc.value.code == "source_error"
+    assert str(exc.value) == "Knowledge graph store is unreadable"
+    assert "MATCH" not in str(exc.value)

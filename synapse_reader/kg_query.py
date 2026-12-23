@@ -684,10 +684,7 @@ def _search_sqlite(
             f"SELECT n.{columns.replace(', ', ', n.')} FROM kg_nodes n "
             f"WHERE {' AND '.join(fts_clauses)} ORDER BY n.node_id LIMIT ?"
         )
-        try:
-            fts_rows = con.execute(fts_sql, [*fts_params, fetch_limit]).fetchall()
-        except sqlite3.OperationalError:
-            fts_rows = []
+        fts_rows = con.execute(fts_sql, [*fts_params, fetch_limit]).fetchall()
         for row in fts_rows:
             _merge_candidate(candidates, _node_from_row(row), 2)
 
