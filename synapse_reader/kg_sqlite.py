@@ -22,6 +22,7 @@ from .kg_model import (
     ObjectField,
     READABLE_SCHEMA_VERSIONS,
     canonical_object_fields,
+    graph_db_path,
     validate_graph_path_str,
 )
 
@@ -145,18 +146,38 @@ def _replace_atomically(src: Path, dst: Path, retries: int = 5) -> None:
             time.sleep(0.05 * (attempt + 1))
 
 
+def _direct_generation_name(out_dir: Path) -> str | None:
+    """Name of a generation explicitly referenced by SYNAPSE_GRAPH_DB, if local."""
+    try:
+        configured = graph_db_path()
+    except GraphValidationError:
+        return None
+    if configured is None:
+        return None
+    try:
+        if configured.resolve().parent != out_dir.resolve():
+            return None
+    except OSError:
+        return None
+    return configured.name
+
+
 def _prune_obsolete_generations(
     out_dir: Path, base_name: str, keep_name: str
 ) -> None:
     """Best-effort removal of stale matching generation files; never follows links."""
     pattern = re.compile(rf"^{re.escape(base_name)}-v1-[0-9a-f]{{16}}\.sqlite$")
     isjunction = getattr(os.path, "isjunction", None)
+    keep = {keep_name}
+    direct = _direct_generation_name(out_dir)
+    if direct is not None:
+        keep.add(direct)
     try:
         entries = list(out_dir.iterdir())
     except OSError:
         return
     for entry in entries:
-        if entry.name == keep_name or pattern.fullmatch(entry.name) is None:
+        if entry.name in keep or pattern.fullmatch(entry.name) is None:
             continue
         try:
             if entry.is_symlink() or (isjunction is not None and isjunction(entry)):

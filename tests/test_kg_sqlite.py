@@ -11,7 +11,7 @@ import pytest
 
 from synapse_reader import kg_model as model
 from synapse_reader import kg_sqlite as store
-from synapse_reader.contracts import GraphStoreError
+from synapse_reader.contracts import SYNAPSE_GRAPH_DB_ENV, GraphStoreError
 
 UNWRITABLE = "Knowledge graph store is unwritable"
 UNREADABLE = "Knowledge graph store is unreadable"
@@ -176,6 +176,17 @@ def test_write_prune_skips_matching_symlink_generation(tmp_path):
     store.write_graph_snapshot(out, new_nodes, new_edges, new_meta)
     assert linked.is_symlink()
     assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_write_prune_preserves_direct_graph_path_generation(tmp_path, monkeypatch):
+    out = tmp_path / "graph"
+    _, _, _, first_sqlite, _ = write_sample(out)
+    monkeypatch.setenv(SYNAPSE_GRAPH_DB_ENV, str(first_sqlite))
+    new_nodes, new_edges, new_meta = next_generation()
+    second_sqlite, _ = store.write_graph_snapshot(out, new_nodes, new_edges, new_meta)
+    assert second_sqlite != first_sqlite
+    assert first_sqlite.exists()
+    assert second_sqlite.exists()
 
 
 def test_prune_cleanup_failure_does_not_fail_publish(tmp_path, monkeypatch):
