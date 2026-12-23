@@ -18,5 +18,8 @@ synapse = "synapse_reader.cli:main"
 [tool.setuptools.packages.find]
 include = ["synapse_reader*"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.setuptools.dynamic]
 version = {attr = "synapse_reader.__version__"}
